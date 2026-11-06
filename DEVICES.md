@@ -511,6 +511,7 @@ hardware. See [CONTRIBUTING.md](CONTRIBUTING.md).
 | Devices | Protocol | Documentation |
 |---|---|---|
 | MediaShout | TCP / HTTP | Unknown |
+| Roland Media Presenter (announced, ships February 2027) | Unknown until release | Unknown |
 
 ### Media servers
 
