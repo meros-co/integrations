@@ -105,7 +105,12 @@ fn tests_bind_loopback_only() {
             &whole[..]
         };
         wildcard_binds(text, &mut problems, &n);
-        for call in ["Core::new()", "Core::with_options(", "mi_core_new()"] {
+        for call in [
+            "Core::new()",
+            "Core::with_options(",
+            "mi_core_new()",
+            "TallyHub::new(",
+        ] {
             if text.contains(call) {
                 problems.push(format!(
                     "{n}: {call} builds a core bound to every interface; use common::core / \

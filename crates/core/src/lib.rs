@@ -29,6 +29,9 @@
 //! module, its discovery protocol nor its own dependencies in the binary. At
 //! run time [`CoreOptions::devices`] narrows a core to some of the built
 //! integrations. The spec engine and transports are shared and always built.
+//!
+//! The `tally` feature adds the `tally` module: a hub that keeps each of the
+//! consumer's cameras or streams lit from the switchers' tally.
 
 // Which helpers a build uses depends on the integrations it includes; a build
 // without every integration leaves some unused, which is not a defect.
@@ -96,6 +99,8 @@ mod ssh;
 #[path = "ssh_disabled.rs"]
 mod ssh;
 pub mod streams;
+#[cfg(feature = "tally")]
+pub mod tally;
 mod tcp;
 mod tcp_listen;
 mod tls;

@@ -1517,9 +1517,10 @@ mod tests {
             assert!(
                 name == "default"
                     || name == "all"
+                    || name == "tally"
                     || groups.contains(name)
                     || ALL_SPECS.iter().any(|(spec, _, _)| spec == name),
-                "feature '{name}' is neither an integration, a vendor group nor 'all'"
+                "feature '{name}' is neither an integration, a vendor group, 'all' nor 'tally'"
             );
         }
     }

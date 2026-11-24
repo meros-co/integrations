@@ -32,6 +32,13 @@ Each device type is one **integration**, named by its spec id
 in [DEVICES.md](DEVICES.md)). You choose which integrations you get, one by one,
 or by vendor (`vendor-sennheiser`, `vendor-sony`, ...), or `all`.
 
+The `tally` feature (Rust) adds a tally hub, `meros_integrations::tally`,
+for a consumer that needs to know whether each of its own cameras or streams
+is on program or preview. It builds in the ATEM, vMix, OBS Studio,
+TriCaster, TSL UMD listener and Tally Arbiter integrations, opens each
+switcher once however many cameras or streams watch it, and only receives
+tally.
+
 **When building**, name the integrations to build in. Every other
 integration, with its spec, code, discovery and dependencies, is left out:
 

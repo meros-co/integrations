@@ -1212,3 +1212,107 @@ async fn atem_label_drawn_from_text_reaches_an_older_switcher() {
     assert!(label.iter().any(|b| *b != 0));
     core.close(id).await;
 }
+
+/// A tally hub with keys on the simulated ATEM and on TSL UMD: each key's
+/// light follows its own source, and a change to one leaves the others.
+#[cfg(all(feature = "tally", feature = "tsl-umd-display"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tally_hub_keeps_each_key_s_light_apart() {
+    use meros_integrations::tally::{Light, TallyHub, TallySource};
+    use meros_integrations::CoreOptions;
+
+    let atem = simulated_atem(Arc::default()).await;
+    let tsl = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let source = |v: Value| -> TallySource { meros_integrations::value::from_value(v).unwrap() };
+    let hub = TallyHub::with_options(
+        vec![
+            (
+                "wide".into(),
+                source(json!({"kind": "atem", "host": "127.0.0.1", "port": atem, "input": 1})),
+            ),
+            (
+                "close".into(),
+                source(json!({"kind": "atem", "host": "127.0.0.1", "port": atem, "input": 2})),
+            ),
+            (
+                "roam".into(),
+                source(json!({"kind": "tsl", "host": "127.0.0.1", "port": tsl, "index": 3})),
+            ),
+        ],
+        common::loopback(CoreOptions::new()),
+    )
+    .unwrap();
+    let changes = hub.subscribe();
+    let first: Vec<(String, Light)> = changes.try_iter().collect();
+    assert_eq!(
+        first.len(),
+        3,
+        "every key's light on subscribing: {first:?}"
+    );
+    // Every switcher opened.
+    assert_eq!(
+        hub.status()
+            .iter()
+            .filter(|s| s.connection != "failed")
+            .count(),
+        3
+    );
+
+    // The switcher's first state: input 1 on program, 2 on preview.
+    let until = |what: &'static str, check: &dyn Fn(&TallyHub) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !check(&hub) {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    until("the ATEM's tally", &|h| {
+        h.light("wide") == Light::Program && h.light("close") == Light::Preview
+    });
+    assert_eq!(hub.light("roam"), Light::Off);
+
+    // A switcher sends TSL to the hub: the roaming camera goes to program,
+    // then preview, and the ATEM's keys stay as they were.
+    let sender = common::core().unwrap();
+    let display = sender
+        .open(OpenRequest {
+            device: "tsl-umd-display".into(),
+            model: "tsl-5-0-udp".into(),
+            host: "127.0.0.1".into(),
+            port: Some(tsl),
+            settings: Default::default(),
+            monitor: true,
+        })
+        .unwrap();
+    for (lh, light) in [("red", Light::Program), ("green", Light::Preview)] {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        // UDP: sent again until the hub's listener has bound and heard it.
+        while hub.light("roam") != light {
+            assert!(Instant::now() < deadline, "TSL {lh} reaches the hub");
+            let outcome = sender
+                .execute(
+                    display,
+                    "set_display",
+                    params(json!({"index": 3, "text": "ROAM", "lh": lh, "rh": "off"})),
+                )
+                .await;
+            assert_eq!(outcome, Ok(Outcome::Unverified));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(hub.light("wide"), Light::Program);
+        assert_eq!(hub.light("close"), Light::Preview);
+    }
+    let seen: Vec<(String, Light)> = changes.try_iter().collect();
+    assert!(seen.contains(&("roam".into(), Light::Program)), "{seen:?}");
+    assert!(seen.contains(&("roam".into(), Light::Preview)), "{seen:?}");
+    assert!(
+        seen.iter()
+            .all(|(k, _)| k == "roam" || k == "wide" || k == "close"),
+        "{seen:?}"
+    );
+    hub.close();
+}
