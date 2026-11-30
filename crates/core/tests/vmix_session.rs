@@ -132,3 +132,87 @@ async fn vmix_end_to_end() {
 
     core.close(id).await;
 }
+
+/// A tally hub on the simulated vMix: until TALLY arrives the active and
+/// preview inputs decide; then the TALLY digits do, so an input on program
+/// only as an overlay goes to program.
+#[cfg(feature = "tally")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tally_hub_shows_an_overlay_on_program() {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use meros_integrations::tally::{Light, TallyHub, TallySource};
+    use meros_integrations::CoreOptions;
+    use tokio::sync::Notify;
+
+    // The XML puts input 1 on program, 2 on preview and input 3 in overlay
+    // 1; TALLY is sent only when the test says so.
+    let send_tally = Arc::new(Notify::new());
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let notify = send_tally.clone();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let (read, mut write) = tcp.into_split();
+        let mut lines = BufReader::new(read).lines();
+        write.write_all(b"VERSION OK 27.0.0.49\r\n").await.unwrap();
+        loop {
+            let reply = tokio::select! {
+                line = lines.next_line() => {
+                    let Ok(Some(line)) = line else { break };
+                    if let Some(what) = line.strip_prefix("SUBSCRIBE ") {
+                        format!("SUBSCRIBE OK {what}\r\n")
+                    } else if line == "XML" {
+                        format!("XML {}\r\n{XML}\r\n", XML.len() + 2)
+                    } else if let Some(query) = line.strip_prefix("ACTS ") {
+                        format!("ACTS OK {query} 0\r\n")
+                    } else {
+                        continue;
+                    }
+                }
+                // Input 1 on program, 3 on program as the overlay, 4 on
+                // preview.
+                _ = notify.notified() => "TALLY OK 1012\r\n".to_string(),
+            };
+            write.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+
+    let source = |input: i64| -> TallySource {
+        meros_integrations::value::from_value(
+            json!({"kind": "vmix", "host": "127.0.0.1", "port": port, "input": input}),
+        )
+        .unwrap()
+    };
+    let hub = TallyHub::with_options(
+        vec![
+            ("camera".into(), source(1)),
+            ("graphic".into(), source(3)),
+            ("pip".into(), source(4)),
+        ],
+        common::loopback(CoreOptions::new()),
+    )
+    .unwrap();
+    let until = |what: &str, check: &dyn Fn(&TallyHub) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !check(&hub) {
+            assert!(Instant::now() < deadline, "{what}: {:?}", hub.status());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    until("the XML's program and preview", &|h| {
+        h.light("camera") == Light::Program
+    });
+    assert_eq!(hub.light("graphic"), Light::Off);
+    assert_eq!(hub.light("pip"), Light::Off);
+
+    send_tally.notify_one();
+    until("TALLY's overlay on program", &|h| {
+        h.light("graphic") == Light::Program && h.light("pip") == Light::Preview
+    });
+    assert_eq!(hub.light("camera"), Light::Program);
+    hub.close();
+}

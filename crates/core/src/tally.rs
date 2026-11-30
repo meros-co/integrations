@@ -50,8 +50,14 @@ pub enum TallySource {
         me: u32,
         input: i64,
     },
-    /// vMix: the key is input number `input`.
-    Vmix { host: String, input: i64 },
+    /// vMix: the key is input number `input`. `port` is the TCP API's port
+    /// when it is not 8099.
+    Vmix {
+        host: String,
+        #[serde(default)]
+        port: Option<u16>,
+        input: i64,
+    },
     /// OBS Studio: on program when the program scene is `name`, or shows a
     /// source called `name`.
     Obs {
@@ -134,6 +140,16 @@ impl TallySource {
                     m["preview"].as_i64() == Some(*input),
                 )
             }
+            // vMix's TALLY digits count an input on program as an overlay or
+            // a stinger too; until the first TALLY line arrives, the active
+            // and preview inputs stand in for them.
+            TallySource::Vmix { input, .. } if state["tally"].is_object() => {
+                let t = &state["tally"][input.to_string()];
+                on(
+                    t["program"].as_bool() == Some(true),
+                    t["preview"].as_bool() == Some(true),
+                )
+            }
             TallySource::Vmix { input, .. } => on(
                 state["program"].as_i64() == Some(*input),
                 state["preview"].as_i64() == Some(*input),
@@ -213,10 +229,10 @@ impl TallySource {
             .unwrap_or_default();
         let mut settings = Map::new();
         let (host, port) = match self {
-            TallySource::Atem { host, port, .. } => (host.clone(), *port),
-            TallySource::Vmix { host, .. } | TallySource::Tricaster { host, .. } => {
-                (host.clone(), None)
+            TallySource::Atem { host, port, .. } | TallySource::Vmix { host, port, .. } => {
+                (host.clone(), *port)
             }
+            TallySource::Tricaster { host, .. } => (host.clone(), None),
             TallySource::Obs {
                 host,
                 port,
@@ -523,6 +539,7 @@ mod tests {
 
         let vmix = TallySource::Vmix {
             host: "v".into(),
+            port: None,
             input: 4,
         };
         assert_eq!(
@@ -533,6 +550,22 @@ mod tests {
             vmix.light(&json!({"program": 1, "preview": 4})),
             Light::Preview
         );
+        // Once TALLY has arrived, its digits decide: input 4 on program only
+        // as an overlay, while input 1 is the active input.
+        let overlaid = json!({"program": 1, "preview": 2, "tally": {
+            "1": {"program": true, "preview": false},
+            "2": {"program": false, "preview": true},
+            "4": {"program": true, "preview": false},
+        }});
+        assert_eq!(vmix.light(&overlaid), Light::Program);
+        let previewed = json!({"program": 1, "preview": 2, "tally": {
+            "4": {"program": false, "preview": true},
+        }});
+        assert_eq!(vmix.light(&previewed), Light::Preview);
+        let off = json!({"program": 4, "tally": {"4": {"program": false, "preview": false}}});
+        assert_eq!(vmix.light(&off), Light::Off);
+        // An input vMix no longer has.
+        assert_eq!(vmix.light(&json!({"tally": {"4": null}})), Light::Off);
 
         let tc = TallySource::Tricaster {
             host: "t".into(),
