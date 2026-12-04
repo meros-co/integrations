@@ -305,6 +305,8 @@ async fn text_binary_json_requests_pings_close_and_reconnect() {
     core.close(id).await;
 }
 
+// The ring provider, as the core uses (deprecated in rustls 0.23.48).
+#[allow(deprecated)]
 fn tls_acceptor() -> tokio_rustls::TlsAcceptor {
     let rcgen::CertifiedKey { cert, key_pair } =
         rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();

@@ -16,6 +16,10 @@ use rustls::{ClientConfig, DigitallySignedStruct, Error, RootCertStore, Signatur
 /// The prefix of every `Closed` reason a TLS failure produces.
 pub const PREFIX: &str = "tls:";
 
+// rustls 0.23.48 deprecates its ring provider for lacking post-quantum key
+// exchange. ring stays: it cross-compiles for phones with nothing but the
+// NDK's clang, which the aws-lc-rs provider does not.
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
@@ -151,7 +155,7 @@ pub(crate) mod testing {
             .unwrap();
         let der = CertificateDer::from(cert.cert.der().to_vec());
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = super::provider();
         Arc::new(
             ServerConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()

@@ -400,6 +400,8 @@ async fn simulate_ws(silent: Arc<AtomicBool>, secure: bool) -> (u16, Log) {
     (port, log)
 }
 
+// The ring provider, as the core uses (deprecated in rustls 0.23.48).
+#[allow(deprecated)]
 fn tls_acceptor() -> tokio_rustls::TlsAcceptor {
     let rcgen::CertifiedKey { cert, key_pair } =
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();

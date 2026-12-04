@@ -103,6 +103,8 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, display: Arc<Mu
     }
 }
 
+// The ring provider, as the core uses (deprecated in rustls 0.23.48).
+#[allow(deprecated)]
 fn tls_acceptor() -> tokio_rustls::TlsAcceptor {
     let rcgen::CertifiedKey { cert, key_pair } =
         rcgen::generate_simple_self_signed(vec!["display".into()]).unwrap();
