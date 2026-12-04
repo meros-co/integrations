@@ -694,7 +694,7 @@ pub(crate) fn dh_compute(req: &DhRequest) -> Result<DhShared, Failure> {
             bytes[clear / 8] &= 0xff >> (clear % 8);
         }
         let x = BoxedUint::from_be_slice(&bytes, prec).expect("sized to the precision");
-        if x.bits_vartime() >= 2 {
+        if x.bit_width_vartime() >= 2 {
             break x;
         }
     };
