@@ -15,8 +15,9 @@
 //!   per message, in order; time tags are not acted on.
 //! - State is only a summary: the senders heard (`ip:port`), how many messages
 //!   each sent and the address of its last, and the total.
-//! - "Connected" means listening. A port that cannot be bound is reported
-//!   disconnected and tried again after 1 s, doubling to 30 s.
+//! - "Connected" means listening, reported once the port is bound. A port
+//!   that cannot be bound is reported disconnected and tried again after
+//!   1 s, doubling to 30 s.
 //! - Opening for commands only changes nothing: listening is the whole
 //!   purpose, and nothing is ever asked of a sender. There is no host: the
 //!   integration is opened without one.
@@ -107,11 +108,10 @@ impl OscListener {
         })
     }
 
+    /// Bind the port. It is reported connected once the bind succeeds
+    /// ([`Module::socket_open`]), not before: a message sent on seeing
+    /// "connected" must not reach a port that is not open yet.
     fn listen(&mut self, cx: &mut Cx) {
-        self.listening = true;
-        // Before the socket: a port that cannot be bound is reported after
-        // this, and must be the last word.
-        cx.connection(Connection::Connected);
         match self.transport {
             Transport::Udp => cx.udp_open(
                 SOCKET,
@@ -234,6 +234,12 @@ impl Module for OscListener {
         cx.complete(id, Ok(Outcome::Unverified));
     }
 
+    fn socket_open(&mut self, cx: &mut Cx, _socket: Key) {
+        self.listening = true;
+        self.retry_after = RETRY_MIN;
+        cx.connection(Connection::Connected);
+    }
+
     fn datagram(&mut self, cx: &mut Cx, _socket: Key, from: SocketAddr, data: &[u8]) {
         self.packet(cx, from, data);
     }
@@ -353,7 +359,13 @@ mod tests {
                 port: 9000
             }
         }));
-        assert!(a.contains(&Action::Connection(Connection::Connected)));
+        // Connected only once the port is bound.
+        assert!(!a.contains(&Action::Connection(Connection::Connected)));
+        let mut cx = Cx::new(0);
+        l.socket_open(&mut cx, SOCKET);
+        assert!(cx
+            .take()
+            .contains(&Action::Connection(Connection::Connected)));
 
         let press = encode("/1/push1", &[super::super::generic_osc::Arg::Float(1.0)]);
         let mut cx = Cx::new(1);
@@ -453,6 +465,30 @@ mod tests {
                 result: Err(CommandError::NotConnected)
             }]
         );
+    }
+
+    /// The first bind fails, the retry binds: "connected" is reported only
+    /// after the retry's bind, never while the port is not open, and the
+    /// retry delay starts over.
+    #[test]
+    fn connected_only_after_a_retried_bind_succeeds() {
+        let connected = |a: &[Action]| a.contains(&Action::Connection(Connection::Connected));
+        let mut l = listener(json!({}));
+        let mut cx = Cx::new(0);
+        l.start(&mut cx);
+        assert!(!connected(&cx.take()));
+        let mut cx = Cx::new(1);
+        l.socket_error(&mut cx, SOCKET, "in use");
+        assert!(!connected(&cx.take()));
+        let mut cx = Cx::new(1001);
+        l.timer(&mut cx, RETRY);
+        let a = cx.take();
+        assert!(a.iter().any(|a| matches!(a, Action::UdpOpen { .. })));
+        assert!(!connected(&a), "not before the retry's bind: {a:?}");
+        let mut cx = Cx::new(1002);
+        l.socket_open(&mut cx, SOCKET);
+        assert!(connected(&cx.take()));
+        assert_eq!(l.retry_after, RETRY_MIN);
     }
 
     #[test]

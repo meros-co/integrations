@@ -191,6 +191,59 @@ async fn udp_from_any_sender_every_message_and_bundles_in_order() {
     .expect("the clash is reported");
 }
 
+/// The port is taken when the listener opens, so its first bind fails; it
+/// is freed, and the retry a second later binds. "Connected" is reported only
+/// after that bind, so the first message sent on seeing it arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn connected_only_once_a_retried_bind_succeeds_and_the_first_message_arrives() {
+    let core = common::core().unwrap();
+    let port = free_port();
+    let taken = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+    let device = open(&core, port, json!({"bind_address": "127.0.0.1"}));
+
+    // While the port is taken: disconnected, and never connected.
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !seen
+            .iter()
+            .any(|c| matches!(c, Connection::Disconnected { .. }))
+        {
+            for e in core.next_events(1024).await {
+                if let Event::Connection {
+                    device: d,
+                    connection,
+                } = e
+                {
+                    if d == device {
+                        seen.push(connection);
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("the failed bind is reported");
+    assert!(
+        !seen.contains(&Connection::Connected),
+        "connected before the port was bound: {seen:?}"
+    );
+    assert_ne!(
+        core.snapshot(device).unwrap().connection,
+        Connection::Connected
+    );
+
+    drop(taken);
+    wait_connected(&core, device).await;
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    sender
+        .send_to(&message("/first", &[1]), ("127.0.0.1", port))
+        .await
+        .unwrap();
+    let got = messages(&core, 1).await;
+    assert_eq!(got[0].0, "/first");
+    assert_eq!(got[0].1, json!([1]));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tcp_slip_two_clients_at_once_and_garbage_closes_only_its_sender() {
     let core = common::core().unwrap();

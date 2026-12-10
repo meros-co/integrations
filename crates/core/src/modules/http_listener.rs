@@ -18,7 +18,7 @@
 //! - Credentials, when configured (HTTP Basic and/or a Bearer token), are
 //!   required of every request; one without them is answered 401 and not
 //!   reported.
-//! - "Connected" means listening. A port that cannot be bound is reported
+//! - "Connected" means listening, reported once the port is bound. A port that cannot be bound is reported
 //!   disconnected and tried again after 1 s, doubling to 30 s. Opening for
 //!   commands only changes nothing: listening is the whole purpose. There is
 //!   no host: the integration is opened without one.
@@ -489,9 +489,9 @@ impl HttpListener {
         })
     }
 
+    /// Bind the port; it is reported connected once the bind succeeds
+    /// ([`Module::socket_open`]).
     fn listen(&mut self, cx: &mut Cx) {
-        self.listening = true;
-        cx.connection(Connection::Connected);
         cx.tcp_serve(SOCKET, self.address, self.port);
     }
 
@@ -794,6 +794,12 @@ impl Module for HttpListener {
         );
     }
 
+    fn socket_open(&mut self, cx: &mut Cx, _socket: Key) {
+        self.listening = true;
+        self.retry_after = RETRY_MIN;
+        cx.connection(Connection::Connected);
+    }
+
     fn tcp_client(&mut self, cx: &mut Cx, _socket: Key, peer: SocketAddr, input: TcpInput) {
         match input {
             TcpInput::Connected => {
@@ -913,7 +919,13 @@ mod tests {
             address: None,
             port: 8088
         }));
-        assert!(a.contains(&Action::Connection(Connection::Connected)));
+        // Connected only once the port is bound.
+        assert!(!a.contains(&Action::Connection(Connection::Connected)));
+        let mut cx = Cx::new(0);
+        l.socket_open(&mut cx, SOCKET);
+        assert!(cx
+            .take()
+            .contains(&Action::Connection(Connection::Connected)));
         let body = br#"{"event":"tally","on":true}"#;
         let head = format!(
             "POST /hooks/tally?cam=2 HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",

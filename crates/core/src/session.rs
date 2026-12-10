@@ -644,13 +644,18 @@ impl Session {
         let mut replies = Vec::new();
         for action in actions {
             match action {
-                Action::UdpOpen { socket, bind } => {
-                    if let Err(message) = self.open_socket(socket, bind).await {
+                Action::UdpOpen { socket, bind } => match self.open_socket(socket, bind).await {
+                    Ok(()) => {
+                        let mut cx = self.cx();
+                        self.module.socket_open(&mut cx, socket);
+                        Box::pin(self.apply(cx.take())).await;
+                    }
+                    Err(message) => {
                         let _ = self
                             .inbound_tx
                             .try_send(Inbound::SocketError { socket, message });
                     }
-                }
+                },
                 Action::UdpSend { socket, to, data } => self.send(socket, to, data).await,
                 Action::UdpClose { socket } => self.drop_socket(socket),
                 Action::UdpJoin { socket, group } => self.multicast(socket, group, true),
@@ -822,6 +827,9 @@ impl Session {
                                     clients: HashMap::new(),
                                 },
                             );
+                            let mut cx = self.cx();
+                            self.module.socket_open(&mut cx, socket);
+                            Box::pin(self.apply(cx.take())).await;
                         }
                         Err(message) => {
                             let mut cx = self.cx();

@@ -1041,6 +1041,13 @@ pub trait Module: Send + 'static {
         let _ = (cx, socket, from, data);
     }
 
+    /// A socket from [`Cx::udp_open`] or [`Cx::tcp_serve`] is bound: from
+    /// here on it receives. A bind that fails reaches
+    /// [`Module::socket_error`] instead.
+    fn socket_open(&mut self, cx: &mut Cx, socket: Key) {
+        let _ = (cx, socket);
+    }
+
     /// A UDP socket failed; it has been closed.
     fn socket_error(&mut self, cx: &mut Cx, socket: Key, message: &str) {
         let _ = (socket, message);
