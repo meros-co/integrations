@@ -3,7 +3,9 @@
 //! Each M/E has the sources it puts on program (its program bus, on-air
 //! keyers, live layers and, for the main M/E, on-air downstream keyers) and
 //! on preview. A switcher that computes its own tally (an ATEM, vMix or
-//! TriCaster does) is believed as it reports, as one M/E. A stale switcher
+//! TriCaster does) is believed as it reports, for its main M/E; its other
+//! M/Es count only where a source is set to carry their program, since what
+//! it shows of them itself is in its own tally already. A stale switcher
 //! contributes nothing: nobody can vouch for what it has on air, so its
 //! lights go out rather than lie.
 //!
@@ -90,8 +92,8 @@ pub struct Switcher {
     pub carries: BTreeMap<String, String>,
 }
 
-/// The id of the program M/E `me` of `switcher` puts out. A switcher
-/// believed for its own tally puts out one, as M/E `1`.
+/// The id of the program M/E `me` of `switcher` puts out. The main M/E of a
+/// switcher that has its own tally but no M/Es yet is `1`.
 pub fn program_id(switcher: &str, me: &str) -> String {
     format!("{switcher}:{me}:pgm")
 }
@@ -160,17 +162,21 @@ impl Switcher {
         Buses { program, preview }
     }
 
-    /// Each M/E's buses. A switcher with its own tally is one M/E, as it
-    /// reports.
-    fn mixes(&self) -> BTreeMap<String, Buses> {
-        match &self.tally {
-            Some(t) => BTreeMap::from([("1".to_string(), Buses::reported(t))]),
-            None => self
-                .mix_effects
-                .keys()
-                .map(|id| (id.clone(), self.buses(id)))
-                .collect(),
+    /// Each M/E's buses. The switcher's own tally, where it has one, is its
+    /// main M/E's, and is the whole answer for the switcher but for the
+    /// other M/Es that are `carried`.
+    fn mixes(&self, carried: impl Fn(&str) -> bool) -> BTreeMap<String, Buses> {
+        let mut own = BTreeMap::new();
+        if let Some(t) = &self.tally {
+            let main = self.main().map_or("1", |m| m);
+            own.insert(main.to_string(), Buses::reported(t));
         }
+        for id in self.mix_effects.keys() {
+            if self.tally.is_none() || (!own.contains_key(id) && carried(id)) {
+                own.insert(id.clone(), self.buses(id));
+            }
+        }
+        own
     }
 
     /// The light of `source` on M/E `me` alone. The switcher's own tally,
@@ -208,14 +214,18 @@ type Carriers<'a> = BTreeMap<&'a str, Vec<(&'a str, &'a str)>>;
 /// The tally of every source on program or preview, by [`source_ref`], from
 /// every switcher by its id. A source that is neither is left out.
 pub fn compute(switchers: &BTreeMap<String, Switcher>) -> BTreeMap<String, SourceTally> {
+    let live = || switchers.iter().filter(|(_, s)| !s.stale);
+    let mut carriers: Carriers = BTreeMap::new();
+    for (id, switcher) in live() {
+        for (source, program) in &switcher.carries {
+            carriers.entry(program).or_default().push((id, source));
+        }
+    }
     // M/Es by the program id they publish.
     let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
-    let mut carriers: Carriers = BTreeMap::new();
-    for (id, switcher) in switchers {
-        if switcher.stale {
-            continue;
-        }
-        for (me, buses) in switcher.mixes() {
+    for (id, switcher) in live() {
+        let carried = |me: &str| carriers.contains_key(program_id(id, me).as_str());
+        for (me, buses) in switcher.mixes(carried) {
             nodes.insert(
                 program_id(id, &me),
                 Node {
@@ -223,9 +233,6 @@ pub fn compute(switchers: &BTreeMap<String, Switcher>) -> BTreeMap<String, Sourc
                     buses,
                 },
             );
-        }
-        for (source, program) in &switcher.carries {
-            carriers.entry(program).or_default().push((id, source));
         }
     }
 
@@ -509,5 +516,167 @@ mod tests {
             ..Default::default()
         };
         assert!(alone(s).is_empty());
+    }
+
+    /// `carried` with its program `me` brought into source `feed` of another
+    /// switcher, which has these sources on program and preview.
+    fn into_another(
+        id: &str,
+        carried: &Switcher,
+        me: &str,
+        program: &str,
+        preview: &str,
+    ) -> BTreeMap<String, SourceTally> {
+        let other = Switcher {
+            mix_effects: BTreeMap::from([(
+                "1".into(),
+                MixEffect {
+                    program: Some(program.into()),
+                    preview: Some(preview.into()),
+                    ..Default::default()
+                },
+            )]),
+            carries: BTreeMap::from([("feed".into(), program_id(id, me))]),
+            ..Default::default()
+        };
+        let mut t = compute(&BTreeMap::from([
+            (id.to_string(), carried.clone()),
+            ("other".to_string(), other),
+        ]));
+        t.retain(|r, _| !r.starts_with("other/"));
+        t
+    }
+
+    fn lit(list: &[(&str, SourceTally)]) -> BTreeMap<String, SourceTally> {
+        list.iter().map(|(r, t)| (r.to_string(), *t)).collect()
+    }
+
+    #[test]
+    fn a_tricaster_s_own_tally_follows_its_main_program() {
+        let row = |source: &str| MixEffect {
+            program: Some(source.into()),
+            ..Default::default()
+        };
+        let tc = Switcher {
+            tally: Some(BTreeMap::from([
+                ("input1".into(), on(true, false)),
+                ("ddr1".into(), on(true, false)),
+                ("input2".into(), on(false, true)),
+            ])),
+            mix_effects: BTreeMap::from([
+                ("main".into(), row("input1")),
+                ("v1".into(), row("input3")),
+            ]),
+            ..Default::default()
+        };
+        assert_eq!(
+            into_another("tc", &tc, "main", "feed", "x"),
+            lit(&[
+                ("tc/input1", on(true, false)),
+                ("tc/ddr1", on(true, false)),
+                ("tc/input2", on(false, true)),
+            ])
+        );
+        assert_eq!(
+            into_another("tc", &tc, "main", "x", "feed"),
+            lit(&[("tc/input1", on(false, true)), ("tc/ddr1", on(false, true))])
+        );
+        assert!(into_another("tc", &tc, "main", "x", "y").is_empty());
+    }
+
+    /// An ATEM with its own tally: input 1 on program with input 3 keyed
+    /// over it, input 2 on preview. M/E 2 has input 4 with 5 keyed over it,
+    /// and 6 on preview.
+    fn two_m_e_atem() -> Switcher {
+        let me = |program: &str, preview: &str, fill: &str| MixEffect {
+            program: Some(program.into()),
+            preview: Some(preview.into()),
+            keyers: vec![key(true, fill)],
+            layers: Vec::new(),
+        };
+        Switcher {
+            tally: Some(BTreeMap::from([
+                ("1".into(), on(true, false)),
+                ("2".into(), on(false, true)),
+                ("3".into(), on(true, false)),
+                ("4".into(), on(false, false)),
+            ])),
+            mix_effects: BTreeMap::from([
+                ("1".into(), me("1", "2", "3")),
+                ("2".into(), me("4", "6", "5")),
+            ]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_atem_s_first_m_e_carried_lights_its_own_tally_as_far_as_it_reaches() {
+        let atem = two_m_e_atem();
+        assert_eq!(
+            into_another("atem", &atem, "1", "feed", "x"),
+            lit(&[
+                ("atem/1", on(true, false)),
+                ("atem/2", on(false, true)),
+                ("atem/3", on(true, false)),
+            ])
+        );
+        assert_eq!(
+            into_another("atem", &atem, "1", "x", "feed"),
+            lit(&[("atem/1", on(false, true)), ("atem/3", on(false, true))])
+        );
+        assert!(into_another("atem", &atem, "1", "x", "y").is_empty());
+    }
+
+    #[test]
+    fn an_atem_s_second_m_e_carried_adds_its_sources_to_the_atem_s_own_tally() {
+        let atem = two_m_e_atem();
+        // M/E 1's program is carried by nothing: it stays as reported.
+        let own = [
+            ("atem/1", on(true, false)),
+            ("atem/2", on(false, true)),
+            ("atem/3", on(true, false)),
+        ];
+        let with = |more: &[(&str, SourceTally)]| lit(&[&own, more].concat());
+        assert_eq!(
+            into_another("atem", &atem, "2", "feed", "x"),
+            with(&[
+                ("atem/4", on(true, false)),
+                ("atem/5", on(true, false)),
+                ("atem/6", on(false, true)),
+            ])
+        );
+        assert_eq!(
+            into_another("atem", &atem, "2", "x", "feed"),
+            with(&[("atem/4", on(false, true)), ("atem/5", on(false, true))])
+        );
+        assert_eq!(into_another("atem", &atem, "2", "x", "y"), with(&[]));
+    }
+
+    #[test]
+    fn an_m_e_nothing_carries_adds_nothing_to_a_switcher_s_own_tally() {
+        let own = lit(&[
+            ("sw/1", on(true, false)),
+            ("sw/2", on(false, true)),
+            ("sw/3", on(true, false)),
+        ]);
+        assert_eq!(alone(two_m_e_atem()), own);
+        // Nor does one only a disconnected switcher carries.
+        let gone = Switcher {
+            stale: true,
+            carries: BTreeMap::from([("feed".into(), program_id("sw", "2"))]),
+            ..Default::default()
+        };
+        let state = BTreeMap::from([("gone".into(), gone), ("sw".into(), two_m_e_atem())]);
+        assert_eq!(compute(&state), own);
+    }
+
+    #[test]
+    fn a_switcher_with_no_m_es_yet_puts_out_its_own_tally_as_m_e_1() {
+        let mut atem = two_m_e_atem();
+        atem.mix_effects.clear();
+        assert_eq!(
+            into_another("atem", &atem, "1", "x", "feed"),
+            lit(&[("atem/1", on(false, true)), ("atem/3", on(false, true))])
+        );
     }
 }
