@@ -75,6 +75,7 @@ can drift as specs change. The quirk text in the spec is the reference.
 - [ ] Check the a=ts-refclk forms real devices write (RFC 7273's domain-nmbr= or the bare domain number in Audinate's sample) and that both read into grandmaster and domain. ([specs/aes67-sap.yaml:116](specs/aes67-sap.yaml#L116))
 - [ ] Check whether current announcers still send a=framecount, and the encodings (L16, L24, AM824) and packet times they announce. ([specs/aes67-sap.yaml:122](specs/aes67-sap.yaml#L122))
 - [ ] Check on a host with several network interfaces that the group is joined on each, and which interface this integration's announcements leave by. ([specs/aes67-sap.yaml:129](specs/aes67-sap.yaml#L129))
+- [ ] Check that RAVENNA devices appear as streams from mDNS and RTSP alone, whether each answers at /by-name/<session> or /<session>, and that a removed session leaves. ([specs/aes67-sap.yaml:173](specs/aes67-sap.yaml#L173))
 
 ## aes70 — AES70 / OCA devices
 
@@ -1964,6 +1965,7 @@ can drift as specs change. The quirk text in the spec is the reference.
 - [ ] Confirm 5004 is the port Audio MIDI Setup offers for a new session, and that the session's advertised _apple-midi._udp SRV port is its control port. ([specs/generic-midi.yaml:101](specs/generic-midi.yaml#L101))
 - [ ] Run the MTC generator into a DAW or lighting console chasing MTC over RTP-MIDI, at 24, 25, 30df and 30: confirm it locks at the time located, reads drop-frame across a minute (00:00:59:28 to 00:01:00:02), and stays within a frame of the core's clock for an hour. ([specs/generic-midi.yaml:457](specs/generic-midi.yaml#L457))
 - [ ] Against an MMC device (a DAW or recorder), confirm READ answers for selected_time_code and motion_control_tally decode as kept, including short time code updates. ([specs/generic-midi.yaml:475](specs/generic-midi.yaml#L475))
+- [ ] Check that a hosted session appears by name in Audio MIDI Setup and rtpMIDI, and that two computers in it at once each receive every message, once, and can be heard. ([specs/generic-midi.yaml:430](specs/generic-midi.yaml#L430))
 
 ## generic-modbus — Generic Modbus TCP server
 
@@ -3350,6 +3352,7 @@ can drift as specs change. The quirk text in the spec is the reference.
 - [ ] Confirm tally from a metadata-only receiver is combined into the source's tally, and is dropped when that connection closes. ([specs/omt.yaml:112](specs/omt.yaml#L112))
 - [ ] Confirm metadata without a terminating NUL is accepted by senders other than libomtnet (the protocol document says the length includes a NUL). ([specs/omt.yaml:131](specs/omt.yaml#L131))
 - [ ] On a PTZ source announcing OMTPTZ Protocol VISCA, confirm inband commands reach the camera and the reply carries the same Sequence. ([specs/omt.yaml:140](specs/omt.yaml#L140))
+- [ ] Check that sources from the OMT vMix and OBS plugins are found as _omt._tcp at the port they listen on. ([specs/omt.yaml:56](specs/omt.yaml#L56))
 
 ## omt-discovery — Open Media Transport (OMT) Discovery Server
 
@@ -3981,6 +3984,7 @@ can drift as specs change. The quirk text in the spec is the reference.
 - [ ] Check that /sys/clock accepts 4 (internal manual) as a write and what it means. ([specs/sennheiser-digital-6000.yaml:169](specs/sennheiser-digital-6000.yaml#L169))
 - [ ] Check whether set_network is replied before the receiver changes address, whether mdns may be written with auto off, and the ipv4_dante auto write (the guide shows only the settings array). ([specs/sennheiser-digital-6000.yaml:175](specs/sennheiser-digital-6000.yaml#L175))
 - [ ] Confirm encryption and sync setting changes reach the transmitter only at its next sync. ([specs/sennheiser-digital-6000.yaml:302](specs/sennheiser-digital-6000.yaml#L302))
+- [ ] Check that the receiver advertises _ssc._udp over mDNS, on which port, and the product name it gives at /device/identity/product (EM 6000 and EM 6000 Dante are told apart from the L 6000 by it). ([specs/sennheiser-digital-6000.yaml:37](specs/sennheiser-digital-6000.yaml#L37))
 
 ## sennheiser-ew-dx — Sennheiser EW-DX
 
@@ -4033,6 +4037,7 @@ can drift as specs change. The quirk text in the spec is the reference.
 - [ ] Confirm /device/warnings uses the numbers the guide lists (0-36) and reports an empty array when nothing is wrong. ([spec](specs/sennheiser-l-6000.yaml#L303))
 - [ ] Confirm /device/identity/product, version and vendor answer as the guide shows ("L6000"), and that /device/language is an array. ([spec](specs/sennheiser-l-6000.yaml#L313))
 - [ ] Confirm the charger accepts subscriptions from sixteen clients and refuses a seventeenth. ([spec](specs/sennheiser-l-6000.yaml#L388))
+- [ ] Check that the charger advertises _ssc._udp over mDNS and the product name it gives at /device/identity/product. ([specs/sennheiser-l-6000.yaml:40](specs/sennheiser-l-6000.yaml#L40))
 
 ## sennheiser-spectera — Sennheiser Spectera
 
@@ -4197,6 +4202,7 @@ can drift as specs change. The quirk text in the spec is the reference.
 - [ ] On ULX-D, confirm set_encryption, regenerate_encryption_key and set_frequency_diversity_mode need an IR sync before audio returns, and how long a key regeneration takes. ([specs/shure-wireless.yaml:654](specs/shure-wireless.yaml#L654))
 - [ ] On an SLX-D+ receiver, record the REM_PAIR messages of a whole pairing (ON, REQUEST with the name in braces, ACCEPT or REJECT, OFF on timeout) and whether GET x ALL includes the LINK_* parameters. ([specs/shure-wireless.yaml:271](specs/shure-wireless.yaml#L271))
 - [ ] On an SLX-D+ receiver, confirm the LINK_STATUS and LINK_TX_MODEL replies carry the slot 1 before the value, and what LINK_TX_REBOOT answers. ([specs/shure-wireless.yaml:92](specs/shure-wireless.yaml#L92))
+- [ ] Check that each receiver announces itself on UDP 8427 (239.255.254.253), how often, and the MODEL it replies with, which decides the model it is reported as; and whether ULX-D and QLX-D reply to GET MODEL at all. ([specs/shure-wireless.yaml:117](specs/shure-wireless.yaml#L117))
 
 ## singular-datastream — Singular.live data stream
 

@@ -3278,7 +3278,8 @@ The MIDI integrations (`generic-midi`, `midi-show-control`) share one link
 Driver Protocol and RFC 6295) the core joins as the initiator (`rtp`) or
 hosts on `local_port` for the device to join (`rtp_host`), with a recovery
 journal in every packet it sends. Hosting, the device may be opened without
-a host: any host may then join.
+a host: any host may then join, up to 32 at once, and the session is
+advertised as `_apple-midi._udp` while it is open (`advertise`).
 mDNS discovery (`mdns`) reports each RTP-MIDI session advertised as
 `_apple-midi._udp` for each MIDI integration in the core, at its control
 port.
