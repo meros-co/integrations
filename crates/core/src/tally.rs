@@ -21,6 +21,10 @@ use serde::{Deserialize, Serialize};
 use crate::value::{Map, Value};
 use crate::{Core, CoreOptions, DeviceId, Event, OpenRequest};
 
+mod on_air;
+
+pub use on_air::{compute, program_id, source_ref, Key, Layer, MixEffect, SourceTally, Switcher};
+
 /// The integrations a hub opens, one per kind of source.
 pub const SPECS: [&str; 6] = [
     "blackmagic-atem",
