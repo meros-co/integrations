@@ -166,3 +166,63 @@ async fn tsl_over_tcp_the_switcher_connects_to_the_listener() {
         meros_integrations::Connection::Connected
     );
 }
+
+/// Closing a tally hub frees its TSL port: a hub opened at once on the same
+/// port, as after the user edits a source, hears the switcher too.
+#[cfg(feature = "tally")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tally_hub_reopens_on_the_same_tsl_port() {
+    use std::time::Instant;
+
+    use meros_integrations::tally::{Light, TallyHub, TallySource};
+    use meros_integrations::CoreOptions;
+
+    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let sender = common::core().unwrap();
+    let display = sender
+        .open(OpenRequest {
+            device: "tsl-umd-display".into(),
+            model: "tsl-5-0-udp".into(),
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            settings: Default::default(),
+            monitor: true,
+        })
+        .unwrap();
+    for (index, lh, light) in [
+        (1, "red", Light::Program),
+        (2, "green", Light::Preview),
+        (1, "red", Light::Program),
+    ] {
+        let source: TallySource = meros_integrations::value::from_value(
+            json!({"kind": "tsl", "host": "127.0.0.1", "port": port, "index": index}),
+        )
+        .unwrap();
+        let hub = TallyHub::with_options(
+            vec![("camera".into(), source)],
+            common::loopback(CoreOptions::new()),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        assert_eq!(hub.light("camera"), Light::Off, "a new hub starts dark");
+        while hub.light("camera") != light {
+            assert!(Instant::now() < deadline, "{:?}", hub.status());
+            // The port was free at once: no bind failed.
+            assert_ne!(hub.status()[0].connection, "disconnected");
+            let outcome = sender
+                .execute(
+                    display,
+                    "set_display",
+                    params(json!({"index": index, "text": "CAM", "lh": lh, "rh": "off"})),
+                )
+                .await;
+            assert_eq!(outcome, Ok(Outcome::Unverified));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        hub.close();
+    }
+}
