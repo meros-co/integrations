@@ -323,3 +323,36 @@ async fn tally_arbiter_wrong_password_is_unauthorized_and_never_retried() {
     assert!(matches!(outcome, Err(CommandError::Auth { .. })));
     core.close(id).await;
 }
+
+/// A tally hub on the simulated Tally Arbiter: each key registers for its
+/// own device and shows that device's busses.
+#[cfg(feature = "tally")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tally_hub_shows_tally_arbiter_s_devices() {
+    use meros_integrations::tally::{Light, TallyHub, TallySource};
+    use meros_integrations::CoreOptions;
+
+    let (port, counts) = simulated_tally_arbiter().await;
+    let source = |device: &str| -> TallySource {
+        meros_integrations::value::from_value(json!({
+            "kind": "tallyArbiter", "host": "127.0.0.1", "port": port,
+            "deviceId": device, "username": "admin", "password": PASSWORD,
+        }))
+        .unwrap()
+    };
+    let hub = TallyHub::with_options(
+        vec![
+            ("wide".into(), source("cam1")),
+            ("close".into(), source("cam2")),
+        ],
+        common::loopback(CoreOptions::new()),
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while (hub.light("wide"), hub.light("close")) != (Light::Program, Light::Preview) {
+        assert!(std::time::Instant::now() < deadline, "{:?}", hub.status());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(counts.listeners.load(Ordering::SeqCst), 2);
+    hub.close();
+}
