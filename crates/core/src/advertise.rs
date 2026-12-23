@@ -9,7 +9,7 @@
 //! Discovery is apart from it: scans ask from their own port.
 //!
 //! The service is given with the address the core is bound to, or every
-//! interface's. A core bound to a loopback address advertises nothing.
+//! interface's but loopback's. A core bound to a loopback address advertises nothing.
 
 use std::net::IpAddr;
 use std::sync::Mutex;
@@ -76,11 +76,14 @@ impl Advertiser {
         let mut daemon = self.daemon.lock().unwrap();
         if daemon.is_none() {
             let new = ServiceDaemon::new().map_err(|e| e.to_string())?;
-            if !bind.is_unspecified() {
+            // Another program on this host hears it on the other interfaces.
+            let chosen = if bind.is_unspecified() {
+                new.disable_interface(vec![IfKind::LoopbackV4, IfKind::LoopbackV6])
+            } else {
                 new.disable_interface(IfKind::All)
                     .and_then(|()| new.enable_interface(IfKind::Addr(bind)))
-                    .map_err(|e| e.to_string())?;
-            }
+            };
+            chosen.map_err(|e| e.to_string())?;
             *daemon = Some(new);
         }
         daemon.clone().ok_or_else(|| "no mDNS responder".into())
