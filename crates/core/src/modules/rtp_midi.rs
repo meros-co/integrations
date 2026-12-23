@@ -1825,7 +1825,7 @@ mod tests {
         let mut cx = Cx::new(40);
         rtp.send(&mut cx, &[Message::Start]).unwrap();
         assert_eq!(sent(&cx.take())[0].1, joiner_data());
-        // Another host is refused while one is in the session.
+        // Another host may join too.
         let other: SocketAddr = "192.0.2.30:7000".parse().unwrap();
         let mut cx = Cx::new(50);
         rtp.datagram(
@@ -1836,9 +1836,14 @@ mod tests {
         );
         assert_eq!(
             sent(&cx.take()),
-            [(CONTROL, other, session_packet(b"NO", 5, rtp.ssrc, None))]
+            [(
+                CONTROL,
+                other,
+                session_packet(b"OK", 5, rtp.ssrc, Some("Meros"))
+            )]
         );
-        // The peer leaves: disconnected, waiting for the next invitation.
+        // The peer leaves, the other having joined one port only:
+        // disconnected, waiting for the next invitation.
         let mut cx = Cx::new(60);
         rtp.datagram(
             &mut cx,
@@ -1855,7 +1860,7 @@ mod tests {
         assert!(!a
             .iter()
             .any(|a| matches!(a, Action::SetTimer { key: RETRY, .. })));
-        // The other host may join now.
+        // The other host may still join.
         let mut cx = Cx::new(70);
         rtp.datagram(
             &mut cx,

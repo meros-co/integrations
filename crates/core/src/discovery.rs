@@ -416,17 +416,20 @@ mod tests {
             "sennheiser-ew-dx",
             "shure-wireless",
         ]));
-        assert_eq!(wireless_only.protocols(), ["mcp"]);
-        assert_eq!(wireless_only.wanted(&request(&[])).unwrap(), ["mcp"]);
+        assert_eq!(wireless_only.protocols(), ["mcp", "shure-slp"]);
+        assert_eq!(
+            wireless_only.wanted(&request(&[])).unwrap(),
+            ["mcp", "shure-slp"]
+        );
         assert_eq!(wireless_only.wanted(&request(&["mcp"])).unwrap(), ["mcp"]);
         let err = wireless_only.wanted(&request(&["ssdp"])).unwrap_err();
         assert!(err.contains("finds only sony-camera"), "{err}");
         let err = wireless_only.wanted(&request(&["bonjour"])).unwrap_err();
         assert!(err.contains("unknown discovery protocol"), "{err}");
 
-        let none = Discovery::new(&catalog(&["shure-wireless"]));
-        assert!(none.wanted(&request(&[])).unwrap().is_empty());
-        assert!(none.wanted(&request(&["mcp"])).is_err());
+        let shure = Discovery::new(&catalog(&["shure-wireless"]));
+        assert_eq!(shure.wanted(&request(&[])).unwrap(), ["shure-slp"]);
+        assert!(shure.wanted(&request(&["mcp"])).is_err());
 
         let projectors = Discovery::new(&catalog(&["pjlink", "kramer-p3000"]));
         assert_eq!(projectors.wanted(&request(&[])).unwrap(), ["pjlink"]);
@@ -434,7 +437,15 @@ mod tests {
         let every = Discovery::new(&Catalog::source_tree());
         assert_eq!(
             every.protocols(),
-            ["mcp", "ssdp", "pjlink", "umbra", "mdns", "dns-sd"]
+            [
+                "mcp",
+                "ssdp",
+                "pjlink",
+                "umbra",
+                "shure-slp",
+                "mdns",
+                "dns-sd"
+            ]
         );
 
         let registries = Discovery::new(&catalog(&["nmos-registry"]));

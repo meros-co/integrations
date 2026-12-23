@@ -102,8 +102,8 @@ async fn a_selected_device_opens_and_any_other_is_refused() {
 #[test]
 fn discovery_runs_only_the_protocols_of_the_selected_devices() {
     let core = wireless();
-    assert_eq!(core.discovery_protocols(), ["mcp"]);
-    for excluded in ["ssdp", "pjlink", "mdns", "dns-sd"] {
+    assert_eq!(core.discovery_protocols(), ["mcp", "shure-slp", "mdns"]);
+    for excluded in ["ssdp", "pjlink", "dns-sd"] {
         let err = core
             .discover(discover(&[excluded], DiscoverAction::Scan))
             .unwrap_err();
@@ -113,11 +113,11 @@ fn discovery_runs_only_the_protocols_of_the_selected_devices() {
         .discover(discover(&["bonjour"], DiscoverAction::Scan))
         .unwrap_err();
     assert!(err.contains("unknown discovery protocol"), "{err}");
-    // Empty means every protocol of the selection: here MCP alone.
+    // Empty means every protocol of the selection.
     core.discover(discover(&[], DiscoverAction::Stop)).unwrap();
 
     let shure_only = common::core_with(CoreOptions::new().devices(["shure-wireless"])).unwrap();
-    assert!(shure_only.discovery_protocols().is_empty());
+    assert_eq!(shure_only.discovery_protocols(), ["shure-slp"]);
     assert!(shure_only
         .discover(discover(&["mcp"], DiscoverAction::Listen))
         .is_err());
