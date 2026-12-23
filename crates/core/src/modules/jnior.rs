@@ -159,7 +159,7 @@ impl Deframer {
                 continue;
             };
             i = skip_ws(&self.buf, i + 1);
-            if self.buf.len() < i + len {
+            if self.buf.len() - i < len {
                 break;
             }
             let object = self.buf[i..i + len].to_vec();
@@ -1305,6 +1305,12 @@ mod tests {
             })
             .flatten()
             .collect()
+    }
+
+    #[test]
+    fn a_length_past_any_buffer_waits_without_panicking() {
+        let mut d = Deframer::default();
+        assert!(d.feed(b"[18446744073709551615,{}]").is_empty());
     }
 
     fn state(actions: &[Action]) -> Value {

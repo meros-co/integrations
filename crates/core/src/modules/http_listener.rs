@@ -279,7 +279,7 @@ fn dechunk(buf: &[u8], max_body: u64) -> Result<Option<(Vec<u8>, usize)>, Refusa
                 }
             }
         }
-        if max_body > 0 && data.len() as u64 + size > max_body {
+        if max_body > 0 && size > max_body.saturating_sub(data.len() as u64) {
             return Err(refuse(413, "the body is larger than max_body_bytes"));
         }
         let size = usize::try_from(size).map_err(|_| refuse(413, "chunk too large"))?;
@@ -906,6 +906,13 @@ mod tests {
             }
         }
         s
+    }
+
+    #[test]
+    fn a_chunk_size_past_any_body_is_refused_without_panicking() {
+        let body = b"1\r\na\r\nffffffffffffffff\r\n";
+        assert!(dechunk(body, 100).is_err());
+        assert!(dechunk(body, 0).is_err());
     }
 
     #[test]

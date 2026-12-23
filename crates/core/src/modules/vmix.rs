@@ -133,7 +133,7 @@ impl Framer {
                 digits if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => {
                     let length: usize = digits.parse().unwrap_or(0);
                     let start = end + 2;
-                    if self.buffer.len() < start + length {
+                    if self.buffer.len() - start < length {
                         // The data has not all arrived.
                         break;
                     }
@@ -1400,6 +1400,12 @@ mod tests {
         ));
         a.extend(settle(&mut m, 14));
         (m, a)
+    }
+
+    #[test]
+    fn a_length_past_any_buffer_waits_without_panicking() {
+        let mut f = Framer::default();
+        assert!(f.feed(b"XML 18446744073709551615\r\n<vmix>").is_empty());
     }
 
     #[test]

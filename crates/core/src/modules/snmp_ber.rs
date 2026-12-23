@@ -483,7 +483,7 @@ impl<'a> Reader<'a> {
             at += n;
             len
         };
-        if at + len > self.end {
+        if len > self.end - at {
             return Err(short());
         }
         self.pos = at + len;
