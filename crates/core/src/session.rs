@@ -289,10 +289,10 @@ impl Session {
     }
 
     fn cx(&self) -> Cx {
-        let unix = std::time::SystemTime::now()
+        let unix_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64);
-        Cx::at(self.started.elapsed().as_millis() as u64, unix)
+            .map_or(0, |d| d.as_nanos() as u64);
+        Cx::at_nanos(self.started.elapsed().as_millis() as u64, unix_ns)
     }
 
     /// Merge `delta` into the settings, validate them, and hand them to the

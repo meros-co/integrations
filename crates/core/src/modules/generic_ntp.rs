@@ -36,27 +36,33 @@ const PROBE_EVERY: Millis = 60_000;
 /// Seconds from the NTP era's start (1900) to the Unix epoch (1970).
 const NTP_UNIX: u64 = 2_208_988_800;
 
-/// A Unix time in milliseconds as an NTP timestamp (§6): seconds since 1900
+const SECOND_NS: u64 = 1_000_000_000;
+
+/// A Unix time in nanoseconds as an NTP timestamp (§6): seconds since 1900
 /// and a binary fraction.
-fn ntp_timestamp(unix_ms: u64) -> u64 {
-    let secs = unix_ms / 1000 + NTP_UNIX;
-    let frac = ((unix_ms % 1000) << 32) / 1000;
+fn ntp_timestamp_ns(unix_ns: u64) -> u64 {
+    let secs = unix_ns / SECOND_NS + NTP_UNIX;
+    let frac = ((unix_ns % SECOND_NS) << 32) / SECOND_NS;
     (secs << 32) | frac
 }
 
-/// An NTP timestamp as Unix milliseconds, as a float to keep the fraction.
-fn unix_ms(ts: u64) -> f64 {
-    let secs = (ts >> 32) as f64 - NTP_UNIX as f64;
-    let frac = (ts & 0xFFFF_FFFF) as f64 / 4_294_967_296.0;
-    (secs + frac) * 1000.0
+/// An NTP timestamp as Unix nanoseconds.
+fn unix_ns(ts: u64) -> i64 {
+    let secs = (ts >> 32) as i64 - NTP_UNIX as i64;
+    let frac = ts & 0xFFFF_FFFF;
+    secs * SECOND_NS as i64 + ((frac * SECOND_NS) >> 32) as i64
+}
+
+fn ns_to_ms(ns: i64) -> f64 {
+    ns as f64 / 1e6
 }
 
 /// The client request (§7.3): LI 0, version 4, mode 3, and our transmit time,
 /// which the server returns as the origin timestamp.
-pub(crate) fn request(unix_ms: u64) -> [u8; 48] {
+fn request_at(sent: u64) -> [u8; 48] {
     let mut p = [0u8; 48];
     p[0] = 0x23;
-    p[40..48].copy_from_slice(&ntp_timestamp(unix_ms).to_be_bytes());
+    p[40..48].copy_from_slice(&sent.to_be_bytes());
     p
 }
 
@@ -71,7 +77,7 @@ fn round(v: f64, places: i32) -> f64 {
 }
 
 /// The server's answer as state, given when the request left (`t1`) and the
-/// answer came (`t4`), both Unix milliseconds of this host. `None` for a
+/// answer came (`t4`), both Unix nanoseconds of this host. `None` for a
 /// packet that is not the answer to `sent`.
 fn decode(p: &[u8], sent: u64, t1: u64, t4: u64) -> Option<Value> {
     if p.len() < 48 {
@@ -102,15 +108,15 @@ fn decode(p: &[u8], sent: u64, t1: u64, t4: u64) -> Option<Value> {
     } else {
         format!("{}.{}.{}.{}", refid[0], refid[1], refid[2], refid[3])
     };
-    let t2 = unix_ms(ts(32));
-    let t3 = unix_ms(ts(40));
-    let (t1, t4) = (t1 as f64, t4 as f64);
+    let t2 = unix_ns(ts(32));
+    let t3 = unix_ns(ts(40));
+    let (t1, t4) = (t1 as i64, t4 as i64);
     // §8: offset ((T2 - T1) + (T3 - T4)) / 2, delay (T4 - T1) - (T3 - T2).
-    let offset = ((t2 - t1) + (t3 - t4)) / 2.0;
-    let delay = ((t4 - t1) - (t3 - t2)).max(0.0);
+    let offset = ((t2 - t1) + (t3 - t4)) / 2;
+    let delay = ((t4 - t1) - (t3 - t2)).max(0);
     let kiss = (stratum == 0).then(|| reference_id.clone());
     let synchronized = leap != "unsynchronized" && (1..=15).contains(&stratum);
-    let reference_time = unix_ms(ts(16));
+    let reference_time = ns_to_ms(unix_ns(ts(16)));
     let mut state = json!({
         "leap": leap,
         "version": version,
@@ -121,8 +127,8 @@ fn decode(p: &[u8], sent: u64, t1: u64, t4: u64) -> Option<Value> {
         "root_dispersion_ms": round(short_ms(&p[8..12]), 3),
         "reference_id": reference_id,
         "reference_time_ms": reference_time.round() as i64,
-        "offset_ms": round(offset, 3),
-        "delay_ms": round(delay, 3),
+        "offset_ms": round(ns_to_ms(offset), 6),
+        "delay_ms": round(ns_to_ms(delay), 6),
         "synchronized": synchronized,
         "kiss_code": kiss.unwrap_or_default(),
     });
@@ -177,9 +183,9 @@ impl GenericNtp {
         if self.in_flight.is_some() {
             return;
         }
-        let t1 = cx.unix_millis();
-        let packet = request(t1);
-        let sent = ntp_timestamp(t1);
+        let t1 = cx.unix_nanos();
+        let sent = ntp_timestamp_ns(t1);
+        let packet = request_at(sent);
         cx.udp_send(SOCKET, self.to, packet.to_vec());
         cx.set_timer(REPLY_TIMER, REPLY_TIMEOUT);
         self.in_flight = Some((sent, t1, cx.now()));
@@ -220,7 +226,7 @@ impl Module for GenericNtp {
         let Some((sent, t1, sent_at)) = self.in_flight else {
             return;
         };
-        let Some(state) = decode(data, sent, t1, cx.unix_millis()) else {
+        let Some(state) = decode(data, sent, t1, cx.unix_nanos()) else {
             return;
         };
         self.in_flight = None;
@@ -344,6 +350,44 @@ mod tests {
             Action::Complete { id: i, result } if *i == id => Some(result.clone()),
             _ => None,
         })
+    }
+
+    fn ntp_timestamp(unix_ms: u64) -> u64 {
+        ntp_timestamp_ns(unix_ms * 1_000_000)
+    }
+
+    fn request(unix_ms: u64) -> [u8; 48] {
+        request_at(ntp_timestamp(unix_ms))
+    }
+
+    #[test]
+    fn offset_and_delay_keep_what_is_below_a_millisecond() {
+        let start = NOW * 1_000_000 + 400_000;
+        let mut m = module(true);
+        let mut cx = Cx::at_nanos(0, start);
+        m.start(&mut cx);
+        let req = sent(&cx.take()).remove(0);
+        // 250 us each way, 50 us in the server, whose clock is 1.5 us ahead.
+        let mut p = answer(&req, NOW);
+        for (at, t) in [(32, 250_000 + 1_500), (40, 300_000 + 1_500)] {
+            p[at..at + 8].copy_from_slice(&ntp_timestamp_ns(start + t).to_be_bytes());
+        }
+        let mut cx = Cx::at_nanos(0, start + 550_000);
+        m.datagram(&mut cx, SOCKET, SocketAddr::new(HOST, 123), &p);
+        let a = cx.take();
+        let state = a
+            .iter()
+            .find_map(|x| match x {
+                Action::State(s) if s.get("offset_ms").is_some() => Some(s.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let near = |name: &str, want: f64| {
+            let got = state[name].as_f64().unwrap();
+            assert!((got - want).abs() < 0.000_01, "{name}: {got}");
+        };
+        near("offset_ms", 0.0015);
+        near("delay_ms", 0.5);
     }
 
     #[test]

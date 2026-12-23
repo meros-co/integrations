@@ -701,8 +701,8 @@ pub enum Action {
 #[derive(Debug)]
 pub struct Cx {
     now: Millis,
-    /// Wall-clock time, milliseconds since the Unix epoch.
-    unix: Millis,
+    /// Wall-clock time, nanoseconds since the Unix epoch.
+    unix_ns: u64,
     actions: Vec<Action>,
 }
 
@@ -716,9 +716,14 @@ impl Cx {
     /// A context at `now` on the session's clock and `unix` milliseconds
     /// since the Unix epoch on the wall clock.
     pub fn at(now: Millis, unix: Millis) -> Cx {
+        Cx::at_nanos(now, unix.saturating_mul(1_000_000))
+    }
+
+    /// [`Cx::at`] with the wall clock in nanoseconds since the Unix epoch.
+    pub fn at_nanos(now: Millis, unix_ns: u64) -> Cx {
         Cx {
             now,
-            unix,
+            unix_ns,
             actions: Vec::new(),
         }
     }
@@ -731,7 +736,13 @@ impl Cx {
     /// service states as a date (a token's expiry). Use [`Cx::now`] for
     /// timeouts and intervals.
     pub fn unix_millis(&self) -> Millis {
-        self.unix
+        self.unix_ns / 1_000_000
+    }
+
+    /// Wall-clock time in nanoseconds since the Unix epoch, for comparing
+    /// clocks. It is read when the callback begins.
+    pub fn unix_nanos(&self) -> u64 {
+        self.unix_ns
     }
 
     /// Report settings the module obtained itself; see [`Action::Credentials`].
