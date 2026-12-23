@@ -41,8 +41,8 @@ use crate::{
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
+use crate::dns_message::{self as dns, Data, Name};
 use crate::events::{Event, EventQueue};
-use crate::mdns::{self, Data, Name};
 use crate::session::Services;
 
 pub(crate) const PROTOCOL: &str = "dns-sd";
@@ -219,7 +219,7 @@ fn system_config() -> Config {
 
 /// One DNS question, with recursion desired and the given id.
 fn question(id: u16, name: &Name, qtype: u16) -> Option<Vec<u8>> {
-    let (mut q, held) = mdns::query(&[(name.clone(), qtype)], 512);
+    let (mut q, held) = dns::query(&[(name.clone(), qtype)], 512);
     if held != 1 {
         return None;
     }
@@ -239,7 +239,7 @@ struct Heard {
 }
 
 impl Heard {
-    fn absorb(&mut self, records: &[mdns::Record], service: &Name) {
+    fn absorb(&mut self, records: &[dns::Record], service: &Name) {
         for r in records {
             let key = r.name.key();
             match &r.data {
@@ -275,7 +275,7 @@ impl Heard {
             let Some(addresses) = self.a.get(&target.key()) else {
                 continue;
             };
-            let txt = self.txt.get(key).map(|s| mdns::txt_pairs(s));
+            let txt = self.txt.get(key).map(|s| dns::txt_pairs(s));
             let mut txt_json = Map::new();
             for (k, v) in txt.iter().flatten() {
                 txt_json.insert(k.clone(), v.as_ref().map_or(Value::Null, |v| json!(v)));
@@ -314,7 +314,7 @@ async fn ask(
     id: &mut u16,
     name: &Name,
     qtype: u16,
-) -> Option<Vec<mdns::Record>> {
+) -> Option<Vec<dns::Record>> {
     let mut buf = vec![0u8; MAX_MESSAGE];
     for server in servers {
         *id = id.wrapping_add(1);
@@ -338,7 +338,7 @@ async fn ask(
                 continue;
             }
             // NXDOMAIN or another error: the server answered, with nothing.
-            return Some(mdns::parse(answer).map(|m| m.records).unwrap_or_default());
+            return Some(dns::parse(answer).map(|m| m.records).unwrap_or_default());
         }
     }
     None
@@ -379,7 +379,7 @@ async fn scan(
     for domain in &domains {
         let service = Name::dotted(&format!("{SERVICE}.{domain}"));
         let mut heard = Heard::default();
-        let Some(records) = ask(&socket, &servers, &mut id, &service, mdns::TYPE_PTR).await else {
+        let Some(records) = ask(&socket, &servers, &mut id, &service, dns::TYPE_PTR).await else {
             log(format!("no DNS server answered for {SERVICE}.{domain}"));
             continue;
         };
@@ -391,19 +391,19 @@ async fn scan(
             .collect();
         for (key, name) in &instances {
             if !heard.srv.contains_key(key) {
-                if let Some(r) = ask(&socket, &servers, &mut id, name, mdns::TYPE_SRV).await {
+                if let Some(r) = ask(&socket, &servers, &mut id, name, dns::TYPE_SRV).await {
                     heard.absorb(&r, &service);
                 }
             }
             if !heard.txt.contains_key(key) {
-                if let Some(r) = ask(&socket, &servers, &mut id, name, mdns::TYPE_TXT).await {
+                if let Some(r) = ask(&socket, &servers, &mut id, name, dns::TYPE_TXT).await {
                     heard.absorb(&r, &service);
                 }
             }
             let target = heard.srv.get(key).map(|(_, t)| t.clone());
             if let Some(target) = target {
                 if !heard.a.contains_key(&target.key()) {
-                    if let Some(r) = ask(&socket, &servers, &mut id, &target, mdns::TYPE_A).await {
+                    if let Some(r) = ask(&socket, &servers, &mut id, &target, dns::TYPE_A).await {
                         heard.absorb(&r, &service);
                     }
                 }
@@ -520,7 +520,7 @@ mod tests {
         let q = question(
             0x1234,
             &Name::dotted("_nmos-query._tcp.studio.example"),
-            mdns::TYPE_PTR,
+            dns::TYPE_PTR,
         )
         .unwrap();
         assert_eq!(&q[..4], &[0x12, 0x34, 0x01, 0x00]);
@@ -579,19 +579,19 @@ mod tests {
             &[
                 (
                     &["_nmos-query", "_tcp", "studio", "example"],
-                    mdns::TYPE_PTR,
+                    dns::TYPE_PTR,
                     labels(&instance),
                 ),
-                (&instance, mdns::TYPE_SRV, srv),
-                (&instance, mdns::TYPE_TXT, txt),
+                (&instance, dns::TYPE_SRV, srv),
+                (&instance, dns::TYPE_TXT, txt),
                 (
                     &["reg", "studio", "example"],
-                    mdns::TYPE_A,
+                    dns::TYPE_A,
                     vec![10, 0, 0, 40],
                 ),
             ],
         );
-        let records = mdns::parse(&message).unwrap().records;
+        let records = dns::parse(&message).unwrap().records;
         let mut heard = Heard::default();
         heard.absorb(&records, &service);
         let events = heard.events("studio.example", IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)));
@@ -630,12 +630,12 @@ mod tests {
             1,
             &[(
                 &["_nmos-query", "_tcp", "studio", "example"],
-                mdns::TYPE_PTR,
+                dns::TYPE_PTR,
                 labels(&instance),
             )],
         );
         let mut heard = Heard::default();
-        heard.absorb(&mdns::parse(&message).unwrap().records, &service);
+        heard.absorb(&dns::parse(&message).unwrap().records, &service);
         assert_eq!(heard.instances.len(), 1);
         assert!(heard
             .events("studio.example", IpAddr::V4(Ipv4Addr::LOCALHOST))
@@ -659,7 +659,7 @@ mod tests {
                 let qtype = u16::from_be_bytes([buf[n - 4], buf[n - 3]]);
                 asked.push(qtype);
                 let reply = match qtype {
-                    mdns::TYPE_PTR => answer(
+                    dns::TYPE_PTR => answer(
                         id,
                         &[(
                             &["_nmos-query", "_tcp", "lab", "test"],
@@ -667,17 +667,17 @@ mod tests {
                             labels(&instance),
                         )],
                     ),
-                    mdns::TYPE_SRV => {
+                    dns::TYPE_SRV => {
                         let mut srv = vec![0, 0, 0, 0, 0x0c, 0x8c];
                         srv.extend(labels(&["host", "lab", "test"]));
                         answer(id, &[(&instance, qtype, srv)])
                     }
-                    mdns::TYPE_TXT => {
+                    dns::TYPE_TXT => {
                         answer(id, &[(&instance, qtype, b"\x0eapi_proto=http".to_vec())])
                     }
                     _ => answer(
                         id,
-                        &[(&["host", "lab", "test"], mdns::TYPE_A, vec![127, 0, 0, 9])],
+                        &[(&["host", "lab", "test"], dns::TYPE_A, vec![127, 0, 0, 9])],
                     ),
                 };
                 // A stray answer with another id first: ignored.
@@ -699,7 +699,7 @@ mod tests {
         .await;
         assert_eq!(
             fake.await.unwrap(),
-            [mdns::TYPE_PTR, mdns::TYPE_SRV, mdns::TYPE_TXT, mdns::TYPE_A]
+            [dns::TYPE_PTR, dns::TYPE_SRV, dns::TYPE_TXT, dns::TYPE_A]
         );
         let found = events.drain(100);
         assert!(

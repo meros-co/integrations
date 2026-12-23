@@ -45,6 +45,24 @@ mod advertise;
 pub mod catalog;
 mod digest;
 mod discovery;
+#[cfg(any(
+    feature = "aes67-sap",
+    feature = "blackmagic-atem",
+    feature = "blackmagic-hyperdeck",
+    feature = "blackmagic-multiview",
+    feature = "blackmagic-smartview",
+    feature = "blackmagic-videohub",
+    feature = "ecamm-live",
+    feature = "generic-midi",
+    feature = "meros-camera",
+    feature = "midi-show-control",
+    feature = "nmos-node",
+    feature = "nmos-registry",
+    feature = "omt",
+    feature = "sennheiser-digital-6000",
+    feature = "sennheiser-l-6000"
+))]
+mod dns_message;
 #[cfg(feature = "nmos-registry")]
 mod dns_sd;
 mod engine;

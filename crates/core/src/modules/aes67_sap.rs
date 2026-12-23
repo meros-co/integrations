@@ -19,11 +19,14 @@
 //! - Announcing is the other half: a description given to `announce` is sent
 //!   now and every interval until withdrawn, and withdrawing or closing the
 //!   integration sends its deletion.
+//! - RAVENNA devices that do not announce over SAP are found by their mDNS
+//!   sessions ([`super::ravenna`]). A stream found both ways is one entry:
+//!   what SAP announced, with where RAVENNA has it.
 //! - Encrypted announcements and payloads other than `application/sdp` are
 //!   skipped; compressed ones (zlib) are inflated. Authentication data is
 //!   skipped, not checked.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::{
@@ -31,9 +34,11 @@ use crate::{
     value::{Map, Value},
 };
 
+use super::ravenna::{Change, Ravenna, Source, MDNS};
 use crate::catalog::Params;
 use crate::module::{
-    Bind, CommandError, CommandId, Connection, Cx, Key, Level, Millis, Module, OpenContext, Outcome,
+    Bind, CommandError, CommandId, Connection, Cx, Key, Level, Millis, Module, OpenContext,
+    Outcome, TcpInput,
 };
 
 const SOCKET: Key = "sap";
@@ -666,6 +671,14 @@ struct Heard {
     stop_unix_ms: Option<u64>,
 }
 
+/// A stream described by a RAVENNA device.
+struct Session {
+    key: String,
+    source: Source,
+    sdp: String,
+    state: Value,
+}
+
 struct Own {
     origin: Origin,
     source: IpAddr,
@@ -682,6 +695,10 @@ pub(crate) struct Aes67Sap {
     retry_after: Millis,
     streams: HashMap<String, Heard>,
     own: Vec<(String, Own)>,
+    /// `None` when the setting turns it off.
+    ravenna: Option<Ravenna>,
+    /// By session name, as `ravenna` gives them.
+    sessions: BTreeMap<String, Session>,
     full_logged: bool,
 }
 
@@ -707,15 +724,19 @@ impl Aes67Sap {
                     .ok_or_else(|| format!("{name} must be at least 1 second")),
             }
         };
+        let timeout = seconds("timeout", 3600)?;
+        let ravenna = s.get("ravenna") != Some(&Value::Bool(false));
         Ok(Aes67Sap {
             group,
             port: ctx.port.unwrap_or(DEFAULT_PORT),
-            timeout: seconds("timeout", 3600)?,
+            timeout,
             interval: seconds("announce_interval", 30)?,
             listening: false,
             retry_after: RETRY_MIN,
             streams: HashMap::new(),
             own: Vec::new(),
+            ravenna: ravenna.then(|| Ravenna::new(timeout)),
+            sessions: BTreeMap::new(),
             full_logged: false,
         })
     }
@@ -738,16 +759,123 @@ impl Aes67Sap {
     }
 
     fn count(&self, patch: &mut Map<String, Value>) {
-        patch.insert("stream_count".into(), json!(self.streams.len()));
+        let sap = self.streams.keys();
+        let keys: HashSet<&String> = sap.chain(self.sessions.values().map(|s| &s.key)).collect();
+        patch.insert("stream_count".into(), json!(keys.len()));
+    }
+
+    /// The RAVENNA session that has a stream; the first by name of several.
+    fn session(&self, key: &str) -> Option<&Session> {
+        self.sessions.values().find(|s| s.key == key)
+    }
+
+    fn is_known(&self, key: &str) -> bool {
+        self.streams.contains_key(key) || self.session(key).is_some()
+    }
+
+    /// Give a stream's whole entry. Lists and fields that went must go too,
+    /// so one that was there is cleared first.
+    fn publish(&self, cx: &mut Cx, key: &str, mut stream: Value, was_known: bool) {
+        stream["local"] = json!(self.own.iter().any(|(k, _)| k == key));
+        if let Some(s) = self.session(key) {
+            stream["ravenna"] = ravenna_state(&s.source);
+        }
+        if was_known {
+            cx.state(json!({ "streams": { key: Value::Null } }));
+        }
+        let mut patch = Map::new();
+        patch.insert("streams".into(), json!({ key: stream }));
+        self.count(&mut patch);
+        cx.state(Value::Object(patch));
+    }
+
+    /// A stream that only RAVENNA has.
+    fn publish_session(&self, cx: &mut Cx, key: &str, was_known: bool) {
+        let Some(s) = self.session(key) else {
+            return;
+        };
+        let mut stream = s.state.clone();
+        stream["sender"] = json!(s.source.address.to_string());
+        self.publish(cx, key, stream, was_known);
+    }
+
+    fn changes(&mut self, cx: &mut Cx, changes: Vec<Change>) {
+        for change in changes {
+            match change {
+                Change::Gone { session, why } => {
+                    if let Some(s) = self.sessions.remove(&session) {
+                        self.released(cx, &s.key, why);
+                    }
+                }
+                Change::Described {
+                    session,
+                    source,
+                    sdp,
+                } => self.described(cx, session, source, sdp),
+            }
+        }
+    }
+
+    fn described(&mut self, cx: &mut Cx, session: String, source: Source, sdp: String) {
+        let same = |s: &Session| s.sdp == sdp && s.source == source;
+        if self.sessions.get(&session).is_some_and(same) {
+            return;
+        }
+        let description = match parse_sdp(&sdp) {
+            Ok(d) => d,
+            Err(why) => {
+                let url = &source.url;
+                cx.log(Level::Debug, format!("skipped {url}'s description: {why}"));
+                return;
+            }
+        };
+        let key = description.origin.key();
+        let was_known = self.is_known(&key);
+        let new = Session {
+            key: key.clone(),
+            source,
+            sdp,
+            state: description.state,
+        };
+        let previous = self.sessions.insert(session, new);
+        if let Some(old) = previous.filter(|old| old.key != key) {
+            self.released(cx, &old.key, "its session describes another stream now");
+        }
+        if !self.streams.contains_key(&key) {
+            self.publish_session(cx, &key, was_known);
+        } else if let Some(s) = self.session(&key) {
+            cx.state(json!({ "streams": { key: { "ravenna": ravenna_state(&s.source) } } }));
+        }
+    }
+
+    /// A RAVENNA session no longer has the stream; SAP or another may.
+    fn released(&mut self, cx: &mut Cx, key: &str, why: &str) {
+        if self.streams.contains_key(key) {
+            let ravenna = self.session(key).map(|s| ravenna_state(&s.source));
+            cx.state(json!({ "streams": { key: { "ravenna": ravenna } } }));
+        } else if self.session(key).is_some() {
+            self.publish_session(cx, key, true);
+        } else {
+            self.gone(cx, key, why);
+        }
+    }
+
+    fn gone(&self, cx: &mut Cx, key: &str, why: &str) {
+        cx.log(Level::Debug, format!("stream {key} removed: {why}"));
+        let mut patch = Map::new();
+        patch.insert("streams".into(), json!({ key: Value::Null }));
+        self.count(&mut patch);
+        cx.state(Value::Object(patch));
     }
 
     fn remove(&mut self, cx: &mut Cx, key: &str, why: &str) {
-        if self.streams.remove(key).is_some() {
-            cx.log(Level::Debug, format!("stream {key} removed: {why}"));
-            let mut patch = Map::new();
-            patch.insert("streams".into(), json!({ key: Value::Null }));
-            self.count(&mut patch);
-            cx.state(Value::Object(patch));
+        if self.streams.remove(key).is_none() {
+            return;
+        }
+        if self.session(key).is_some() {
+            self.publish_session(cx, key, true);
+        } else {
+            self.gone(cx, key, why);
         }
     }
 
@@ -816,6 +944,7 @@ impl Aes67Sap {
             }
             return;
         }
+        let was_known = self.is_known(&key);
         let period = previous.map(|last| now.saturating_sub(last));
         self.streams.insert(
             key.clone(),
@@ -831,15 +960,7 @@ impl Aes67Sap {
         stream["announcer"] = json!(sap.source.to_string());
         stream["sender"] = json!(from.ip().to_string());
         stream["message_hash"] = json!(sap.hash);
-        stream["local"] = json!(self.own.iter().any(|(k, _)| *k == key));
-        // Replace the whole entry: lists and fields that went must go too.
-        let mut patch = Map::new();
-        if previous.is_some() {
-            cx.state(json!({ "streams": { key.clone(): Value::Null } }));
-        }
-        patch.insert("streams".into(), json!({ key: stream }));
-        self.count(&mut patch);
-        cx.state(Value::Object(patch));
+        self.publish(cx, &key, stream, was_known);
     }
 
     fn expire(&mut self, cx: &mut Cx) {
@@ -910,7 +1031,7 @@ impl Aes67Sap {
             Some((_, existing)) => *existing = own,
             None => self.own.push((key.clone(), own)),
         }
-        if self.streams.contains_key(&key) {
+        if self.is_known(&key) {
             cx.state(json!({ "streams": { key.clone(): { "local": true } } }));
         }
         if first {
@@ -945,6 +1066,14 @@ impl Aes67Sap {
     }
 }
 
+fn ravenna_state(source: &Source) -> Value {
+    json!({
+        "session": source.name,
+        "url": source.url,
+        "server": source.server,
+    })
+}
+
 /// A deletion of one of this integration's announcements: the same hash and
 /// source, and the description's `o=` line as payload (RFC 2974 section 4).
 fn deletion(own: &Own) -> Vec<u8> {
@@ -966,6 +1095,9 @@ impl Module for Aes67Sap {
         }));
         self.listen(cx);
         cx.set_timer(EXPIRE, EXPIRE_EVERY);
+        if let Some(r) = &mut self.ravenna {
+            r.start(cx);
+        }
     }
 
     fn command(&mut self, cx: &mut Cx, id: CommandId, name: &str, params: &Params) {
@@ -979,12 +1111,27 @@ impl Module for Aes67Sap {
         cx.complete(id, result);
     }
 
-    fn datagram(&mut self, cx: &mut Cx, _socket: Key, from: SocketAddr, data: &[u8]) {
+    fn datagram(&mut self, cx: &mut Cx, socket: Key, from: SocketAddr, data: &[u8]) {
+        if socket == MDNS {
+            let changes = self.ravenna.as_mut().map(|r| r.datagram(cx, from, data));
+            return self.changes(cx, changes.unwrap_or_default());
+        }
         cx.alive();
         self.packet(cx, from, data);
     }
 
-    fn socket_error(&mut self, cx: &mut Cx, _socket: Key, message: &str) {
+    fn tcp(&mut self, cx: &mut Cx, _socket: Key, input: TcpInput) {
+        let changes = self.ravenna.as_mut().map(|r| r.tcp(cx, input));
+        self.changes(cx, changes.unwrap_or_default());
+    }
+
+    fn socket_error(&mut self, cx: &mut Cx, socket: Key, message: &str) {
+        if socket == MDNS {
+            if let Some(r) = &mut self.ravenna {
+                r.socket_error(cx, message);
+            }
+            return;
+        }
         self.listening = false;
         cx.log(Level::Warning, format!("SAP socket: {message}"));
         cx.connection(Connection::Disconnected {
@@ -1015,6 +1162,10 @@ impl Module for Aes67Sap {
                 self.expire(cx);
                 cx.set_timer(EXPIRE, EXPIRE_EVERY);
             }
+            key if Ravenna::owns(key) => {
+                let changes = self.ravenna.as_mut().map(|r| r.timer(cx, key));
+                self.changes(cx, changes.unwrap_or_default());
+            }
             _ => {}
         }
     }
@@ -1027,6 +1178,9 @@ impl Module for Aes67Sap {
             }
         }
         cx.udp_close(SOCKET);
+        if let Some(r) = &mut self.ravenna {
+            r.stop(cx);
+        }
     }
 }
 
@@ -1176,6 +1330,99 @@ mod tests {
         );
         assert_eq!(m["media_clock"], json!({"source": "direct", "offset": 0}));
         assert_eq!(stream["sdp"], SAMPLE);
+    }
+
+    fn found(session: &str, sdp: &str) -> Change {
+        Change::Described {
+            session: session.into(),
+            source: Source {
+                name: session.into(),
+                address: ANNOUNCER,
+                url: format!("rtsp://10.0.1.2:554/by-name/{session}"),
+                server: None,
+            },
+            sdp: sdp.into(),
+        }
+    }
+
+    fn lost(session: &str) -> Change {
+        Change::Gone {
+            session: session.into(),
+            why: "withdrawn by its device",
+        }
+    }
+
+    #[test]
+    fn a_stream_found_over_sap_and_ravenna_is_one_entry() {
+        const KEY: &str = "10.0.1.2:123456";
+        let mut s = started();
+        let mut state = json!({});
+        let mut now = 0;
+        let mut step = |s: &mut Aes67Sap, change: Result<Change, bool>| {
+            now += 1_000;
+            let mut cx = Cx::new(now);
+            match change {
+                Ok(change) => s.changes(&mut cx, vec![change]),
+                Err(deletion) => {
+                    let packet = build_sap(deletion, 1, ANNOUNCER, SAMPLE);
+                    s.datagram(&mut cx, SOCKET, from(), &packet);
+                }
+            }
+            merged(&cx.take(), &mut state);
+            state.clone()
+        };
+        // RAVENNA alone.
+        let at = step(&mut s, Ok(found("Main", SAMPLE)));
+        let stream = &at["streams"][KEY];
+        assert_eq!(
+            (&at["stream_count"], &stream["channels"]),
+            (&json!(1), &json!(4))
+        );
+        assert_eq!(stream["ravenna"]["session"], "Main");
+        assert_eq!(stream["sender"], "10.0.1.2");
+        assert!(stream.get("announcer").is_none());
+        // Then SAP too: still one, and it survives either going.
+        let at = step(&mut s, Err(false));
+        assert_eq!(at["stream_count"], 1);
+        assert_eq!(at["streams"][KEY]["announcer"], "10.0.1.2");
+        assert_eq!(at["streams"][KEY]["ravenna"]["session"], "Main");
+        let at = step(&mut s, Err(true));
+        assert_eq!(at["stream_count"], 1);
+        assert!(at["streams"][KEY].get("announcer").is_none());
+        step(&mut s, Err(false));
+        let at = step(&mut s, Ok(lost("Main")));
+        assert_eq!(at["stream_count"], 1);
+        assert!(at["streams"][KEY].get("ravenna").is_none());
+        let at = step(&mut s, Err(true));
+        assert_eq!(
+            (&at["stream_count"], &at["streams"]),
+            (&json!(0), &json!({}))
+        );
+        // A session that comes to describe another stream leaves the first.
+        step(&mut s, Ok(found("Main", SAMPLE)));
+        let other = SAMPLE.replace("123456", "777");
+        let at = step(&mut s, Ok(found("Main", &other)));
+        assert_eq!(at["stream_count"], 1);
+        assert_eq!(at["streams"]["10.0.1.2:777"]["name"], "My sample flow");
+        assert!(at["streams"].get(KEY).is_none());
+    }
+
+    #[test]
+    fn ravenna_does_not_disturb_sap_and_can_be_turned_off() {
+        let mut s = started();
+        let mut cx = Cx::new(10);
+        s.socket_error(&mut cx, MDNS, "in use");
+        let a = cx.take();
+        assert!(a.iter().all(|a| matches!(a, Action::Log { .. })), "{a:?}");
+        assert!(s.listening);
+        let opens = |s: &mut Aes67Sap| {
+            let mut cx = Cx::new(0);
+            s.start(&mut cx);
+            let opened = |a: &Action| matches!(a, Action::UdpOpen { socket: MDNS, .. });
+            cx.take().iter().any(opened)
+        };
+        assert!(opens(&mut sap(json!({}))));
+        assert!(!opens(&mut sap(json!({"ravenna": false}))));
     }
 
     #[test]

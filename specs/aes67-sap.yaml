@@ -52,15 +52,21 @@ source:
   - title: "RAVENNA Operating Principles, Draft 1.0 (section 3.3.3)"
     author: ALC NetworX
     url: "https://ravenna-network.com/wp-content/uploads/2020/02/RAVENNA_Operating_Principles_-_Draft_1.0_final.pdf"
-    note: "Session-level a=clock-domain:PTPv2 <domain>, media-level a=sync-time and a=clock-deviation."
+    note: >
+      Session-level a=clock-domain:PTPv2 <domain>, media-level a=sync-time and
+      a=clock-deviation. Sessions advertised by DNS-SD as _rtsp._tcp with the
+      subtype _ravenna_session, and described by RTSP DESCRIBE.
 
 settings:
   group: { type: string, default: "239.255.255.255", pattern: '^[0-9.]+$', max_length: 15, label: SAP group, description: "The multicast group heard and announced to: 239.255.255.255 for the IPv4 Local Scope that AES67 and Dante use; 224.2.127.254 for global-scope announcers (open a second integration for both)." }
   timeout: { type: float, default: 3600, min: 1, label: Timeout (s), description: "A stream not heard for this long, or for ten of its announcement periods if that is longer, is removed. RFC 2974 sets one hour." }
   announce_interval: { type: float, default: 30, min: 1, label: Announcement interval (s), description: "How often this integration repeats its own announcements, each time a third earlier or later at random." }
+  ravenna: { type: bool, default: true, label: Find RAVENNA sessions, description: "Also find the sessions RAVENNA devices advertise over mDNS, and read each one's description from the device over RTSP. Off listens to SAP alone." }
 
 ports:
   - { port: 9875, protocol: udp, role: control, listener: core, note: "SAP, on the group setting's multicast address (239.255.255.255 by default); the port given when opening overrides it" }
+  - { port: 5353, protocol: udp, role: discovery, listener: core, note: "mDNS, on 224.0.0.251, for RAVENNA sessions; off with the ravenna setting" }
+  - { port: 554, protocol: tcp, role: control, note: "RTSP, to each RAVENNA device for its descriptions; the port it advertises is used" }
 
 models:
   - id: generic
@@ -100,7 +106,8 @@ state:
   streams.*.origin.address_type: { type: string, description: "o= address type (IP4 or IP6)" }
   streams.*.origin.address: { type: string, description: "o= unicast address of the sender" }
   streams.*.announcer: { type: string, description: "The SAP originating source" }
-  streams.*.sender: { type: string, description: "The IP address the announcement came from" }
+  streams.*.sender: { type: string, description: "The IP address the announcement came from, or the RAVENNA device's" }
+  streams.*.ravenna: { type: object, description: "For a stream a RAVENNA device advertises: {session (its advertised name), url (where its description was read), server (the device's name for its own software, or null)}. A stream found only this way has no announcer or message_hash" }
   streams.*.message_hash: { type: int, description: "The SAP message identifier hash, changed by the announcer on each change" }
   streams.*.local: { type: bool, description: "Whether this integration announces it" }
   streams.*.uri: { type: string, description: "u=" }
@@ -160,3 +167,14 @@ quirks:
       state marked local. The default interval of 30 s is shorter than RFC 2974's
       300 s minimum for a busy group, as AES67 announcers are commonly seen
       to use; set it to 300 where the group carries many announcements.
+  - models: [all]
+    severity: info
+    text: >
+      RAVENNA sessions are looked for every 45 s, and each one's description
+      is read again then, at /by-name/<session> and, when it is not there, at
+      /<session>. A stream both announced over SAP and advertised by RAVENNA
+      is one entry, with SAP's description. A session leaves when its device
+      withdraws it, or when its description could not be read for 7.5 minutes
+      or the timeout setting, whichever is longer. Other RTSP servers, such
+      as cameras, are asked too and left out when they describe no audio;
+      they are asked again after 90 s, doubling to 30 minutes.

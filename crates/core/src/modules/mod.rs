@@ -201,6 +201,8 @@ mod ptp;
 mod qsys;
 #[cfg(feature = "middle-atlantic-racklink")]
 mod racklink;
+#[cfg(feature = "aes67-sap")]
+mod ravenna;
 #[cfg(feature = "resolume")]
 mod resolume_push;
 #[cfg(any(feature = "generic-midi", feature = "midi-show-control"))]
