@@ -61,7 +61,8 @@
 //! a refusal, an unanswered invitation or the peer's `BY`.
 //!
 //! Hosting, the core listens on its control port (5004 unless set) and the
-//! next, answers an invitation (`IN`) on each with `OK` from the same port,
+//! next. When no port was set and that pair is taken, as by the host's own
+//! MIDI driver, it listens on another free pair and reports it. It answers an invitation (`IN`) on each with `OK` from the same port,
 //! and sends to the ports the invitations came from. Only the device's host
 //! may join when one is given, otherwise any host; while one host is in the
 //! session another's invitation is refused (`NO`). The initiator keeps the
@@ -76,7 +77,7 @@ use crate::json;
 
 use super::rtp_journal::{Item, Journal};
 use crate::midi::Message;
-use crate::module::{Bind, CommandError, Connection, Cx, Key, Millis};
+use crate::module::{Bind, CommandError, Connection, Cx, Key, Level, Millis};
 
 pub(crate) const CONTROL: Key = "rtp-control";
 pub(crate) const DATA: Key = "rtp-data";
@@ -111,6 +112,8 @@ const WATCH_EVERY: Millis = 10_000;
 const MAX_LIST: usize = 1000;
 const VERSION: u32 = 2;
 const PAYLOAD_TYPE: u8 = 0x61;
+/// Other pairs tried, hosting, when the default one is taken.
+const PORT_TRIES: u32 = 20;
 /// The ephemeral range a session's control port is chosen in, with room for
 /// its data port above it.
 const LOCAL_PORTS: (u16, u16) = (49152, 65534);
@@ -148,6 +151,9 @@ pub(crate) struct Rtp {
     name: String,
     /// The local control port the operator fixed, if any.
     fixed_local: Option<u16>,
+    /// Hosting on the default port: other pairs that may still be tried when
+    /// it is taken.
+    other_ports: u32,
     local: u16,
     ssrc: u32,
     token: u32,
@@ -216,6 +222,7 @@ impl Rtp {
             last_sync: 0,
             name: name.to_string(),
             fixed_local,
+            other_ports: 0,
             local: 0,
             ssrc: 0,
             token: 0,
@@ -253,6 +260,14 @@ impl Rtp {
         rtp.hosting = true;
         rtp.only = only;
         rtp.phase = Phase::Listen;
+        rtp
+    }
+
+    /// Host on the default port, or on another free pair when it is taken.
+    pub(crate) fn host_anywhere(only: Option<IpAddr>, name: &str, seed: u64) -> Rtp {
+        let mut rtp = Rtp::host(DEFAULT_PORT, only, name, seed);
+        rtp.fixed_local = None;
+        rtp.other_ports = PORT_TRIES;
         rtp
     }
 
@@ -503,6 +518,22 @@ impl Rtp {
         }
         cx.udp_close(CONTROL);
         cx.udp_close(DATA);
+        if self.hosting && self.phase == Phase::Listen && self.other_ports > 0 {
+            self.other_ports -= 1;
+            let taken = self.local;
+            self.local = self.pick_local();
+            cx.log(
+                Level::Info,
+                format!(
+                    "local UDP port {taken} or {}: {message}; hosting on {} instead",
+                    taken + 1,
+                    self.local
+                ),
+            );
+            cx.state(json!({"session": {"local_port": self.local}}));
+            self.open_sockets(cx);
+            return true;
+        }
         if self.hosting {
             let reason = format!(
                 "local UDP port {} or {}: {message}",
@@ -1681,6 +1712,49 @@ mod tests {
             a,
             Action::Connection(Connection::Disconnected { reason }) if reason.contains("synchronised")
         )));
+    }
+
+    #[test]
+    fn hosting_moves_to_another_pair_only_when_no_port_was_set() {
+        let mut rtp = Rtp::host_anywhere(None, "Meros", 9);
+        let mut cx = Cx::new(0);
+        rtp.start(&mut cx);
+        let mut cx = Cx::new(1);
+        rtp.socket_error(&mut cx, CONTROL, "in use");
+        let a = cx.take();
+        let port = rtp.local;
+        assert_ne!(port, DEFAULT_PORT);
+        for (socket, port) in [(CONTROL, port), (DATA, port + 1)] {
+            assert!(a.contains(&Action::UdpOpen {
+                socket,
+                bind: Bind::Any {
+                    address: None,
+                    port
+                }
+            }));
+        }
+        assert!(a.contains(&Action::State(json!({"session": {"local_port": port}}))));
+        assert!(!a
+            .iter()
+            .any(|a| matches!(a, Action::Connection(Connection::Disconnected { .. }))));
+        // With every pair refused it stops trying and waits.
+        for _ in 0..PORT_TRIES {
+            let mut cx = Cx::new(2);
+            rtp.socket_error(&mut cx, CONTROL, "denied");
+        }
+        assert_eq!(rtp.phase, Phase::Idle);
+
+        // A port the operator set is never exchanged for another.
+        let mut rtp = Rtp::host(5004, None, "Meros", 9);
+        let mut cx = Cx::new(0);
+        rtp.start(&mut cx);
+        let mut cx = Cx::new(1);
+        rtp.socket_error(&mut cx, CONTROL, "in use");
+        assert_eq!(rtp.local, 5004);
+        assert!(cx
+            .take()
+            .iter()
+            .any(|a| matches!(a, Action::Connection(Connection::Disconnected { .. }))));
     }
 
     #[test]
