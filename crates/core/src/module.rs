@@ -481,6 +481,31 @@ pub enum Action {
         socket: Key,
         group: std::net::Ipv4Addr,
     },
+    /// Send one datagram to an IPv4 multicast group out of every interface
+    /// the core uses, on a socket opened with [`Bind::Network`]; `UdpSend`
+    /// goes out of the one the system routes the group to. A core bound to a
+    /// loopback address sends none.
+    UdpMulticast {
+        socket: Key,
+        to: std::net::SocketAddrV4,
+        data: Vec<u8>,
+    },
+    /// Advertise a service this session offers over mDNS (DNS-SD), replacing
+    /// any advertised under this key, until `Withdraw` or the session's end.
+    /// `service` is its full type (`_apple-midi._udp.local.`), `name` the
+    /// instance's, `host` the first label of the host name it is given under.
+    /// A core bound to a loopback address advertises nothing.
+    Advertise {
+        key: Key,
+        service: &'static str,
+        name: String,
+        host: String,
+        port: u16,
+    },
+    /// Withdraw what `Advertise` advertised under this key.
+    Withdraw {
+        key: Key,
+    },
     /// Connect, replacing any connection open under this key.
     TcpOpen {
         socket: Key,

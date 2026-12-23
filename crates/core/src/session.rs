@@ -152,6 +152,8 @@ pub(crate) struct Services {
     pub(crate) http: HttpClients,
     /// Frames of every device's streams, outside the event queue.
     pub(crate) streams: Arc<crate::streams::Streams>,
+    #[cfg(any(feature = "generic-midi", feature = "midi-show-control"))]
+    pub(crate) advertiser: crate::advertise::Advertiser,
 }
 
 /// What any consumer can read about a device without asking it.
@@ -199,6 +201,8 @@ pub(crate) struct Session {
     started: Instant,
     timers: HashMap<Key, Instant>,
     sockets: HashMap<Key, Socket>,
+    #[cfg(any(feature = "generic-midi", feature = "midi-show-control"))]
+    advertised: HashMap<Key, crate::advertise::Advertised>,
     streams: HashMap<Key, Stream>,
     tcp: HashMap<Key, crate::tcp::Connection>,
     /// SSH sessions shared by this device's tunneled streams.
@@ -256,6 +260,8 @@ impl Session {
             started: Instant::now(),
             timers: HashMap::new(),
             sockets: HashMap::new(),
+            #[cfg(any(feature = "generic-midi", feature = "midi-show-control"))]
+            advertised: HashMap::new(),
             streams: HashMap::new(),
             tcp: HashMap::new(),
             ssh: crate::ssh::Sessions::default(),
@@ -660,6 +666,41 @@ impl Session {
                 Action::UdpClose { socket } => self.drop_socket(socket),
                 Action::UdpJoin { socket, group } => self.multicast(socket, group, true),
                 Action::UdpLeave { socket, group } => self.multicast(socket, group, false),
+                Action::UdpMulticast { socket, to, data } => {
+                    self.send_multicast(socket, to, &data).await
+                }
+                #[cfg(any(feature = "generic-midi", feature = "midi-show-control"))]
+                Action::Advertise {
+                    key,
+                    service,
+                    name,
+                    host,
+                    port,
+                } => {
+                    self.advertised.remove(key);
+                    let bind = self.services.bind_address;
+                    let advertiser = &self.services.advertiser;
+                    match advertiser.advertise(bind, service, &name, &host, port) {
+                        Ok(Some(service)) => {
+                            self.advertised.insert(key, service);
+                        }
+                        Ok(None) => {}
+                        Err(e) => self.services.events.push(Event::Log {
+                            device: self.device,
+                            level: Level::Warning,
+                            message: format!(
+                                "cannot advertise '{name}' over mDNS ({e}); it can still be \
+                                 reached by address"
+                            ),
+                        }),
+                    }
+                }
+                #[cfg(any(feature = "generic-midi", feature = "midi-show-control"))]
+                Action::Withdraw { key } => {
+                    self.advertised.remove(key);
+                }
+                #[cfg(not(any(feature = "generic-midi", feature = "midi-show-control")))]
+                Action::Advertise { .. } | Action::Withdraw { .. } => {}
                 Action::TcpOpen { socket, to } => {
                     self.close_tcp(socket);
                     let generation = self.next_generation;
@@ -1180,6 +1221,36 @@ impl Session {
         }
     }
 
+    /// Send to a multicast group out of every interface the core uses.
+    async fn send_multicast(&mut self, key: Key, to: std::net::SocketAddrV4, data: &[u8]) {
+        let Some(Socket::Own {
+            socket,
+            network: true,
+            ..
+        }) = self.sockets.get(&key)
+        else {
+            return;
+        };
+        // Link-local groups are sent with TTL 255 (RFC 6762 section 11).
+        if to.ip().octets()[..3] == [224, 0, 0] {
+            let _ = socket.set_multicast_ttl_v4(255);
+        }
+        for (interface, _) in crate::discovery::interfaces(self.services.bind_address) {
+            let chosen = socket2::SockRef::from(&**socket).set_multicast_if_v4(&interface);
+            let sent = match chosen {
+                Ok(()) => socket.send_to(data, to).await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = sent {
+                self.services.events.push(Event::Log {
+                    device: self.device,
+                    level: Level::Debug,
+                    message: format!("send to {to} on {interface} failed: {e}"),
+                });
+            }
+        }
+    }
+
     fn close_tcp(&mut self, key: Key) {
         if let Some(c) = self.tcp.remove(key) {
             c.task.abort();
@@ -1553,6 +1624,8 @@ mod tests {
             shared_tcp: Default::default(),
             http: crate::http::HttpClients::new().unwrap(),
             streams: Default::default(),
+            #[cfg(any(feature = "generic-midi", feature = "midi-show-control"))]
+            advertiser: Default::default(),
         });
         let snapshot = Arc::new(Mutex::new(DeviceSnapshot {
             connection: crate::module::Connection::Connecting,
@@ -1661,6 +1734,8 @@ mod tests {
             shared_tcp: Default::default(),
             http: crate::http::HttpClients::new().unwrap(),
             streams: Default::default(),
+            #[cfg(any(feature = "generic-midi", feature = "midi-show-control"))]
+            advertiser: Default::default(),
         });
         let snapshot = Arc::new(Mutex::new(DeviceSnapshot {
             connection: Connection::Connecting,

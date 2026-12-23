@@ -59,6 +59,43 @@ async fn a_hosted_session_opens_without_a_host() {
     ));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hosted_session_takes_another_port_pair_when_5004_is_taken() {
+    // Held here, or already by another program: taken either way.
+    let _held = std::net::UdpSocket::bind("127.0.0.1:5004");
+    let core = core();
+    let id = core
+        .open(OpenRequest {
+            device: "generic-midi".into(),
+            model: "generic".into(),
+            host: String::new(),
+            port: None,
+            settings: params(json!({"link": "rtp_host"})),
+            monitor: true,
+        })
+        .unwrap();
+    let port = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = core.snapshot(id).unwrap().state;
+            if let Some(port) = state["session"]["local_port"].as_u64() {
+                return port as u16;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("another pair within 5 s");
+    assert_ne!(port, 5004);
+    let control = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let data = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut invite = vec![0xFF, 0xFF, b'I', b'N', 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2];
+    invite.extend_from_slice(b"Desk\0");
+    ask(&control, ("127.0.0.1", port), &invite, b"OK").await;
+    ask(&data, ("127.0.0.1", port + 1), &invite, b"OK").await;
+    wait_connection(&core, id, |c| *c == Connection::Connected).await;
+    core.close(id).await;
+}
+
 /// Two consecutive ports free on loopback for UDP and TCP: an RTP-MIDI
 /// session's control and data ports.
 fn free_pair() -> u16 {

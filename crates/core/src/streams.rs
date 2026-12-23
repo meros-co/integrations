@@ -505,6 +505,8 @@ mod tests {
             shared_tcp: Default::default(),
             http: crate::http::HttpClients::new().unwrap(),
             streams: Default::default(),
+            #[cfg(any(feature = "generic-midi", feature = "midi-show-control"))]
+            advertiser: Default::default(),
         });
         let calls = Arc::new(Mutex::new(Vec::new()));
         let snapshot = Arc::new(Mutex::new(DeviceSnapshot {

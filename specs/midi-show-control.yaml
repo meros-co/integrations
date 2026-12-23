@@ -49,6 +49,8 @@ settings:
                   description: "With link rtp or rtp_host, the name the core gives itself in the RTP-MIDI session, which the other host shows." }
   local_port: { type: int, min: 1024, max: 65534, label: Local RTP port,
                 description: "The local control port (the data port is the next): with link rtp leave unset to pick a free one at random; with link rtp_host the hosted session's port; unset, 5004, or another free pair when that is taken (session.local_port says which)." }
+  advertise: { type: bool, default: true, label: Advertise session,
+               description: "With link rtp_host, advertise the session over Bonjour (_apple-midi._udp) under the session name, so other hosts list it. Off hosts it unadvertised; they then add the core's address and port by hand." }
   device_id: { type: int, min: 0, max: 127, default: 127, label: Device ID,
                description: "The device ID commands go to when they do not give one: 0 to 111 a device, 112 to 126 groups 1 to 15, 127 all-call." }
   command_format: { type: enum, values: [lighting, moving_lights, color_changers, strobes, lasers, chasers, sound, music, cd_players, eprom_playback, audio_tape_machines, intercoms, amplifiers, audio_effects_devices, equalizers, machinery, rigging, flys, lifts, turntables, trusses, robots, animation, floats, breakaways, barges, video, video_tape_machines, video_cassette_machines, video_disc_players, video_switchers, video_effects, video_character_generators, video_still_stores, video_monitors, projection, film_projectors, slide_projectors, video_projectors, dissolvers, shutter_controls, process_control, hydraulic_oil, h2o, co2, compressed_air, natural_gas, fog, smoke, cracked_haze, pyro, fireworks, explosions, flame, smoke_pots, all_types],
@@ -282,8 +284,10 @@ state:
   link:                    { type: string, description: "rtp, rtp_host or port" }
   session.peer_name:       { type: string, description: "With link rtp or rtp_host, the name the other host gives itself in the session" }
   session.peer_ssrc:       { type: int, description: "With link rtp or rtp_host, the other host's RTP synchronization source" }
-  session.peer_address:    { type: string, description: "With link rtp or rtp_host, the other host's control port as ip:port (hosting: the host that joined)" }
+  session.peer_address:    { type: string, description: "With link rtp or rtp_host, the other host's control port as ip:port (hosting: the one of the hosts in the session that joined first, as for peer_name and peer_ssrc; session.peers has all)" }
   session.local_port:      { type: int, description: "With link rtp or rtp_host, the core's control port (its data port is the next)" }
+  session.peers.*.name: { type: string, description: "With link rtp_host, each host now in the session, keyed by its RTP synchronization source: the name it gives itself" }
+  session.peers.*.address: { type: string, description: "With link rtp_host, that host's control port as ip:port" }
   last:                    { type: object, description: "The last MSC message received: {device_id, command_format, command} and what it carried: cue, list, path, time, control, value, macro, sequence, max_time, status_code, status, or hex for a command not listed" }
   cue_lists.*.command:     { type: string, description: "Per cue list received (key: the list, or default when none was given): the last of go, stop, resume, timed_go, load, go_off and go_jam_clock" }
   cue_lists.*.cue:         { type: string, description: "The cue it named, or \"\" for the next or current cue (changed: was null, which a state patch reads as a removal)" }

@@ -1043,6 +1043,10 @@ impl Module for GenericMidi {
         self.receive(cx, messages);
     }
 
+    fn socket_open(&mut self, cx: &mut Cx, socket: Key) {
+        self.link.socket_open(cx, socket);
+    }
+
     fn socket_error(&mut self, cx: &mut Cx, socket: Key, message: &str) {
         self.link.socket_error(cx, socket, message);
     }

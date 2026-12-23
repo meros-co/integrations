@@ -45,8 +45,7 @@ impl MidiLink {
     /// The link the settings choose: `link` `rtp` (the default) to the
     /// device's host and port (5004 unless given), or `rtp_host` on
     /// `local_port` (5004 unless given, or another free pair when that is
-    /// taken) for the device's host (or any) to
-    /// join.
+    /// taken) for the device's host (or any) to join.
     pub(crate) fn from_context(ctx: &OpenContext) -> Result<MidiLink, String> {
         let name = text_setting(ctx, "session_name").unwrap_or_else(|| "Meros".into());
         let local = ctx
@@ -68,10 +67,11 @@ impl MidiLink {
             }
             Some("rtp_host") => {
                 let only = (!ctx.host.is_unspecified()).then_some(ctx.host);
-                match local {
+                let rtp = match local {
                     Some(port) => Rtp::host(port, only, &name, seed()),
                     None => Rtp::host_anywhere(only, &name, seed()),
-                }
+                };
+                rtp.advertised(ctx.settings.get("advertise") != Some(&Value::Bool(false)))
             }
             Some(other) => return Err(format!("link '{other}' is not rtp or rtp_host")),
         };
@@ -119,6 +119,10 @@ impl MidiLink {
     /// A timer of the link's; false for any other.
     pub(crate) fn timer(&mut self, cx: &mut Cx, key: Key) -> bool {
         self.rtp.timer(cx, key)
+    }
+
+    pub(crate) fn socket_open(&mut self, cx: &mut Cx, socket: Key) {
+        self.rtp.socket_open(cx, socket);
     }
 
     /// A socket of the link's failed; false for any other.

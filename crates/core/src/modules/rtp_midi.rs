@@ -62,22 +62,27 @@
 //!
 //! Hosting, the core listens on its control port (5004 unless set) and the
 //! next. When no port was set and that pair is taken, as by the host's own
-//! MIDI driver, it listens on another free pair and reports it. It answers an invitation (`IN`) on each with `OK` from the same port,
-//! and sends to the ports the invitations came from. Only the device's host
-//! may join when one is given, otherwise any host; while one host is in the
-//! session another's invitation is refused (`NO`). The initiator keeps the
-//! session with clock synchronization, which the core answers (the round
-//! trip of the exchange is the latency); Apple has it run at least once a
-//! minute, so a session with none for 90 s is ended (`BY`), and the core
-//! waits for an invitation again, as after the peer's `BY`.
+//! MIDI driver, it listens on another free pair and reports it. The session
+//! is advertised as `_apple-midi._udp` under its name while its ports are
+//! open, unless the integration says not to. The core answers an invitation
+//! (`IN`) on each port with `OK` from the same port, and sends to the ports
+//! the invitations came from. Only the device's host may join when one is
+//! given, otherwise any host, and several may be in the session at once: MIDI
+//! goes to every one of them, each with its own recovery journal, and MIDI
+//! from any of them is the device's. A host is told apart by its SSRC. The
+//! initiators keep the session with clock synchronization, which the core
+//! answers (the round trip of the exchange is the latency); Apple has it run
+//! at least once a minute, so a peer with none for 90 s is sent `BY`. When
+//! the last peer has left, the device is disconnected and the core waits for
+//! an invitation again.
 
 use std::net::{IpAddr, SocketAddr};
 
-use crate::json;
+use crate::{json, value::Value};
 
 use super::rtp_journal::{Item, Journal};
 use crate::midi::Message;
-use crate::module::{Bind, CommandError, Connection, Cx, Key, Level, Millis};
+use crate::module::{Action, Bind, CommandError, Connection, Cx, Key, Level, Millis};
 
 pub(crate) const CONTROL: Key = "rtp-control";
 pub(crate) const DATA: Key = "rtp-data";
@@ -114,13 +119,16 @@ const VERSION: u32 = 2;
 const PAYLOAD_TYPE: u8 = 0x61;
 /// Other pairs tried, hosting, when the default one is taken.
 const PORT_TRIES: u32 = 20;
+/// Hosts let into a hosted session at once: a bound on what a flood of
+/// invitations from made-up addresses can take.
+const MAX_PEERS: usize = 32;
 /// The ephemeral range a session's control port is chosen in, with room for
 /// its data port above it.
 const LOCAL_PORTS: (u16, u16) = (49152, 65534);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Phase {
-    /// Waiting to invite again.
+    /// Waiting to invite, or hosting to open the ports, again.
     Idle,
     Control {
         tries: u32,
@@ -128,27 +136,67 @@ enum Phase {
     Data {
         tries: u32,
     },
-    /// Hosting: waiting for an invitation.
+    /// Hosting: taking invitations, whoever is in the session.
     Listen,
-    /// Hosting: the control port's invitation accepted, the data port's
-    /// awaited.
-    Accepted,
+    /// The peer's session joined.
     Open,
+}
+
+/// One host in the session with the core: the one whose session the core
+/// joined, or each that joined the core's.
+#[derive(Debug)]
+struct Peer {
+    ssrc: u32,
+    name: String,
+    control: SocketAddr,
+    data: SocketAddr,
+    token: u32,
+    /// Joined on both ports; until then only the control port's.
+    open: bool,
+    /// When it last synchronized clocks, or was let in.
+    last_sync: Millis,
+    /// The first packet sent to it, and the recovery journal of those since.
+    since: u64,
+    journal: Journal,
+    /// The last sequence number received from it, and whether feedback on
+    /// it is due.
+    received_seq: Option<u16>,
+    feedback_due: bool,
+    decoder: Decoder,
+}
+
+impl Peer {
+    fn new(ssrc: u32, name: String, control: SocketAddr, token: u32) -> Peer {
+        Peer {
+            ssrc,
+            name,
+            control,
+            data: SocketAddr::new(control.ip(), control.port().wrapping_add(1)),
+            token,
+            open: false,
+            last_sync: 0,
+            since: 0,
+            journal: Journal::new(),
+            received_seq: None,
+            feedback_due: false,
+            decoder: Decoder::default(),
+        }
+    }
 }
 
 /// One RTP-MIDI session, the core as initiator or hosting it.
 #[derive(Debug)]
 pub(crate) struct Rtp {
-    peer: IpAddr,
-    peer_control: u16,
-    peer_data: u16,
+    /// The control port of the host whose session the core joins.
+    target: SocketAddr,
     /// Hosting the session rather than joining one, and the only host that
     /// may join, if any.
     hosting: bool,
     only: Option<IpAddr>,
-    /// Hosting: when the initiator last synchronized clocks.
-    last_sync: Millis,
     name: String,
+    /// Hosting: advertise the session, and which of its ports are bound.
+    advertise: bool,
+    bound: [bool; 2],
     /// The local control port the operator fixed, if any.
     fixed_local: Option<u16>,
     /// Hosting on the default port: other pairs that may still be tried when
@@ -158,24 +206,25 @@ pub(crate) struct Rtp {
     ssrc: u32,
     token: u32,
     phase: Phase,
-    peer_ssrc: Option<u32>,
+    /// Reported connected.
+    connected: bool,
+    /// In the order they joined.
+    peers: Vec<Peer>,
+    /// The control port of the peer last heard MIDI from.
+    heard: SocketAddr,
     /// The next packet's extended sequence number (its low 16 bits go on
-    /// the wire).
+    /// the wire); every packet goes to every peer.
     seq: u64,
-    journal: Journal,
     /// Guard packets sent since MIDI last went out, while they are being
     /// sent, and the last packet that carried MIDI.
     guards: Option<u32>,
     last_midi: u64,
-    /// The last sequence number received, for feedback.
-    received_seq: Option<u16>,
     feedback_armed: bool,
     /// The timestamp of the clock synchronization awaiting its answer.
     sync_sent: Option<u64>,
     syncs: u32,
     misses: u32,
     retry: Millis,
-    decoder: Decoder,
     rng: u64,
 }
 
@@ -209,36 +258,41 @@ fn u64_at(b: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_be_bytes(b.get(at..at + 8)?.try_into().ok()?))
 }
 
+/// The name an `IN` or `OK` ends with.
+fn peer_name(data: &[u8]) -> String {
+    let name = data.get(16..).unwrap_or_default();
+    let end = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    String::from_utf8_lossy(&name[..end]).into_owned()
+}
+
 impl Rtp {
     /// A session with the peer whose control port is `peer`, announcing
     /// `name`. `seed` makes the SSRC, token and chosen ports.
     pub(crate) fn new(peer: SocketAddr, name: &str, fixed_local: Option<u16>, seed: u64) -> Rtp {
         let mut rtp = Rtp {
-            peer: peer.ip(),
-            peer_control: peer.port(),
-            peer_data: peer.port().wrapping_add(1),
+            target: peer,
             hosting: false,
             only: None,
-            last_sync: 0,
             name: name.to_string(),
+            advertise: false,
+            bound: [false; 2],
             fixed_local,
             other_ports: 0,
             local: 0,
             ssrc: 0,
             token: 0,
             phase: Phase::Idle,
-            peer_ssrc: None,
+            connected: false,
+            peers: Vec::new(),
+            heard: peer,
             seq: 0,
-            journal: Journal::new(),
             guards: None,
             last_midi: 0,
-            received_seq: None,
             feedback_armed: false,
             sync_sent: None,
             syncs: 0,
             misses: 0,
             retry: RETRY_MIN,
-            decoder: Decoder::default(),
             rng: seed | 1,
         };
         rtp.ssrc = rtp.random() as u32;
@@ -271,6 +325,13 @@ impl Rtp {
         rtp
     }
 
+    /// Hosting: advertise the session (`_apple-midi._udp`) while its ports
+    /// are open.
+    pub(crate) fn advertised(mut self, advertise: bool) -> Rtp {
+        self.advertise = advertise;
+        self
+    }
+
     /// Whether the core hosts the session.
     pub(crate) fn hosting(&self) -> bool {
         self.hosting
@@ -295,12 +356,13 @@ impl Rtp {
     }
 
     pub(crate) fn is_open(&self) -> bool {
-        self.phase == Phase::Open
+        self.peers.iter().any(|p| p.open)
     }
 
-    /// The peer's control port, as the source of what it sends.
+    /// The control port of the peer last heard from, as the source of what
+    /// it sent.
     pub(crate) fn source(&self) -> SocketAddr {
-        SocketAddr::new(self.peer, self.peer_control)
+        self.heard
     }
 
     /// Our clock: 100-microsecond units since the session started.
@@ -308,15 +370,16 @@ impl Rtp {
         cx.now() * 10
     }
 
-    fn control_addr(&self) -> SocketAddr {
-        SocketAddr::new(self.peer, self.peer_control)
+    /// The data port of the host the core joins.
+    fn target_data(&self) -> SocketAddr {
+        SocketAddr::new(self.target.ip(), self.target.port().wrapping_add(1))
     }
 
-    fn data_addr(&self) -> SocketAddr {
-        SocketAddr::new(self.peer, self.peer_data)
-    }
-
-    fn open_sockets(&self, cx: &mut Cx) {
+    fn open_sockets(&mut self, cx: &mut Cx) {
+        if self.bound == [true; 2] && self.advertise {
+            cx.push(Action::Withdraw { key: CONTROL });
+        }
+        self.bound = [false; 2];
         cx.udp_open(
             CONTROL,
             Bind::Any {
@@ -333,6 +396,25 @@ impl Rtp {
         );
     }
 
+    /// A socket is bound: once both are, a hosted session is advertised.
+    pub(crate) fn socket_open(&mut self, cx: &mut Cx, socket: Key) {
+        let at = match socket {
+            CONTROL => 0,
+            DATA => 1,
+            _ => return,
+        };
+        self.bound[at] = true;
+        if self.hosting && self.advertise && self.bound == [true; 2] {
+            cx.push(Action::Advertise {
+                key: CONTROL,
+                service: "_apple-midi._udp.local.",
+                name: self.name.clone(),
+                host: format!("rtp-midi-{:08x}", self.ssrc),
+                port: self.local,
+            });
+        }
+    }
+
     pub(crate) fn start(&mut self, cx: &mut Cx) {
         cx.connection(Connection::Connecting);
         self.open_sockets(cx);
@@ -345,57 +427,125 @@ impl Rtp {
 
     fn invite(&mut self, cx: &mut Cx) {
         self.token = self.random() as u32;
-        self.peer_ssrc = None;
+        self.peers.clear();
         self.phase = Phase::Control { tries: 1 };
         let packet = session_packet(b"IN", self.token, self.ssrc, Some(&self.name));
-        cx.udp_send(CONTROL, self.control_addr(), packet);
+        cx.udp_send(CONTROL, self.target, packet);
         cx.set_timer(INVITE, INVITE_EVERY);
     }
 
-    fn bye(&self, cx: &mut Cx) {
-        let packet = session_packet(b"BY", self.token, self.ssrc, None);
-        cx.udp_send(CONTROL, self.control_addr(), packet);
+    fn bye(&self, cx: &mut Cx, peer: &Peer) {
+        let packet = session_packet(b"BY", peer.token, self.ssrc, None);
+        cx.udp_send(CONTROL, peer.control, packet);
+    }
+
+    /// Leave every peer, or the invitation being made.
+    fn bye_all(&self, cx: &mut Cx) {
+        if self.peers.is_empty() {
+            if matches!(self.phase, Phase::Control { .. } | Phase::Data { .. }) {
+                let packet = session_packet(b"BY", self.token, self.ssrc, None);
+                cx.udp_send(CONTROL, self.target, packet);
+            }
+            return;
+        }
+        for peer in &self.peers {
+            self.bye(cx, peer);
+        }
     }
 
     /// The session failed: report it and invite again after a while, or,
-    /// hosting, wait for the next invitation.
+    /// hosting with no one left in the session, wait for the next
+    /// invitation.
     fn fail(&mut self, cx: &mut Cx, reason: String) {
-        for key in [INVITE, SYNC, FEEDBACK, GUARD, WATCH] {
+        for key in [INVITE, SYNC, FEEDBACK, GUARD] {
             cx.cancel_timer(key);
         }
         self.sync_sent = None;
         self.feedback_armed = false;
+        self.guards = None;
+        self.connected = false;
         if self.hosting {
-            self.phase = Phase::Listen;
-            self.peer_ssrc = None;
+            if self.peers.is_empty() {
+                cx.cancel_timer(WATCH);
+            }
             cx.connection(Connection::Disconnected {
                 reason: format!("{reason}; waiting for an invitation"),
             });
             return;
         }
+        self.peers.clear();
         self.phase = Phase::Idle;
         cx.connection(Connection::Disconnected { reason });
         cx.set_timer(RETRY, self.retry);
         self.retry = (self.retry * 2).min(RETRY_MAX);
     }
 
-    /// Both ports joined: the session is open.
-    fn opened(&mut self, cx: &mut Cx) {
-        cx.cancel_timer(INVITE);
-        self.phase = Phase::Open;
-        self.retry = RETRY_MIN;
-        self.syncs = 0;
-        self.misses = 0;
-        self.sync_sent = None;
-        self.received_seq = None;
-        self.decoder = Decoder::default();
-        self.journal = Journal::new();
-        self.guards = None;
-        cx.connection(Connection::Connected);
+    /// Hosting: a peer is out of the session, which goes on while others are
+    /// in it.
+    fn remove(&mut self, cx: &mut Cx, at: usize, reason: &str) {
+        let first = self.first();
+        let gone = self.peers.remove(at);
+        // One that never finished joining, or was joining again.
+        if !gone.open && (self.is_open() || !self.connected) {
+            return;
+        }
+        let mut session = json!({"peers": {gone.ssrc.to_string(): null}});
+        if !self.is_open() {
+            cx.state(json!({"session": session}));
+            self.fail(cx, reason.to_string());
+            return;
+        }
+        if first == Some(at) {
+            self.describe(&mut session);
+        }
+        cx.state(json!({"session": session}));
+        cx.log(Level::Info, format!("{} left: {reason}", gone.name));
+    }
+
+    /// The peer `session.peer_*` describes: the first to have joined, or
+    /// the one joining when there is none.
+    fn first(&self) -> Option<usize> {
+        let open = self.peers.iter().position(|p| p.open);
+        open.or(self.peers.len().checked_sub(1))
+    }
+
+    fn describe(&self, session: &mut Value) {
+        if let Some(peer) = self.first().and_then(|at| self.peers.get(at)) {
+            session["peer_name"] = json!(peer.name);
+            session["peer_ssrc"] = json!(peer.ssrc);
+            session["peer_address"] = json!(peer.control.to_string());
+        }
+        session["local_port"] = json!(self.local);
+    }
+
+    /// Both ports joined: the peer is in the session.
+    fn opened(&mut self, cx: &mut Cx, at: usize) {
+        let first = !self.is_open();
+        let (now, seq) = (cx.now(), self.seq);
+        let peer = &mut self.peers[at];
+        peer.open = true;
+        peer.last_sync = now;
+        peer.since = seq;
+        if first {
+            self.guards = None;
+            self.connected = true;
+            cx.connection(Connection::Connected);
+        }
         if self.hosting {
-            self.last_sync = cx.now();
+            let peer = &self.peers[at];
+            let mut session = json!({"peers": {peer.ssrc.to_string(): {
+                "name": peer.name, "address": peer.control.to_string(),
+            }}});
+            self.describe(&mut session);
+            cx.state(json!({"session": session}));
             cx.set_timer(WATCH, WATCH_EVERY);
         } else {
+            cx.cancel_timer(INVITE);
+            self.phase = Phase::Open;
+            self.retry = RETRY_MIN;
+            self.syncs = 0;
+            self.misses = 0;
+            self.sync_sent = None;
             self.sync(cx);
         }
     }
@@ -404,7 +554,7 @@ impl Rtp {
         if self.sync_sent.is_some() {
             self.misses += 1;
             if self.misses >= SYNC_MISSES {
-                self.bye(cx);
+                self.bye_all(cx);
                 self.fail(
                     cx,
                     format!(
@@ -418,7 +568,7 @@ impl Rtp {
         self.sync_sent = Some(now);
         cx.udp_send(
             DATA,
-            self.data_addr(),
+            self.target_data(),
             sync_packet(self.ssrc, 0, [now, 0, 0]),
         );
         self.syncs += 1;
@@ -430,13 +580,31 @@ impl Rtp {
         cx.set_timer(SYNC, next);
     }
 
+    /// Hosting: end the session with peers that stopped synchronizing, and
+    /// drop those that never joined the data port.
+    fn watch(&mut self, cx: &mut Cx) {
+        let now = cx.now();
+        let silent = |p: &Peer| now.saturating_sub(p.last_sync) >= PEER_SYNC_TIMEOUT;
+        while let Some(at) = self.peers.iter().position(silent) {
+            self.bye(cx, &self.peers[at]);
+            let reason = format!(
+                "the peer has not synchronised clocks for {} s",
+                PEER_SYNC_TIMEOUT / 1000
+            );
+            self.remove(cx, at, &reason);
+        }
+        if !self.peers.is_empty() {
+            cx.set_timer(WATCH, WATCH_EVERY);
+        }
+    }
+
     /// A timer of the session's; false for any other.
     pub(crate) fn timer(&mut self, cx: &mut Cx, key: Key) -> bool {
         match key {
             INVITE => {
                 let (tries, socket, to, port) = match self.phase {
-                    Phase::Control { tries } => (tries, CONTROL, self.control_addr(), "control"),
-                    Phase::Data { tries } => (tries, DATA, self.data_addr(), "data"),
+                    Phase::Control { tries } => (tries, CONTROL, self.target, "control"),
+                    Phase::Data { tries } => (tries, DATA, self.target_data(), "data"),
                     _ => return true,
                 };
                 if tries >= INVITE_TRIES {
@@ -464,11 +632,15 @@ impl Rtp {
             }
             FEEDBACK => {
                 self.feedback_armed = false;
-                if let (true, Some(seq)) = (self.is_open(), self.received_seq) {
+                for peer in self.peers.iter_mut().filter(|p| p.open && p.feedback_due) {
+                    peer.feedback_due = false;
+                    let Some(seq) = peer.received_seq else {
+                        continue;
+                    };
                     let mut out = vec![0xFF, 0xFF, b'R', b'S'];
                     out.extend_from_slice(&self.ssrc.to_be_bytes());
                     out.extend_from_slice(&((seq as u32) << 16).to_be_bytes());
-                    cx.udp_send(CONTROL, self.control_addr(), out);
+                    cx.udp_send(CONTROL, peer.control, out);
                 }
             }
             RETRY if self.hosting => {
@@ -477,25 +649,13 @@ impl Rtp {
                 self.phase = Phase::Listen;
             }
             RETRY => self.invite(cx),
-            WATCH => {
-                if self.is_open() {
-                    if cx.now().saturating_sub(self.last_sync) >= PEER_SYNC_TIMEOUT {
-                        self.bye(cx);
-                        self.fail(
-                            cx,
-                            format!(
-                                "the peer has not synchronised clocks for {} s",
-                                PEER_SYNC_TIMEOUT / 1000
-                            ),
-                        );
-                    } else {
-                        cx.set_timer(WATCH, WATCH_EVERY);
-                    }
-                }
-            }
+            WATCH => self.watch(cx),
             GUARD => {
                 if let Some(sent) = self.guards {
-                    if self.is_open() && !self.journal.acknowledged(self.last_midi) {
+                    let last = self.last_midi;
+                    let missing =
+                        |p: &Peer| p.open && p.since <= last && !p.journal.acknowledged(last);
+                    if self.peers.iter().any(missing) {
                         self.packet(cx, &[], Vec::new());
                         let sent = sent + 1;
                         self.guards = Some(sent);
@@ -516,36 +676,40 @@ impl Rtp {
         if socket != CONTROL && socket != DATA {
             return false;
         }
+        if self.bound == [true; 2] && self.advertise {
+            cx.push(Action::Withdraw { key: CONTROL });
+        }
+        self.bound = [false; 2];
         cx.udp_close(CONTROL);
         cx.udp_close(DATA);
-        if self.hosting && self.phase == Phase::Listen && self.other_ports > 0 {
+        let reason = format!(
+            "local UDP port {} or {}: {message}",
+            self.local,
+            self.local + 1
+        );
+        if self.hosting && self.peers.is_empty() && self.other_ports > 0 {
             self.other_ports -= 1;
-            let taken = self.local;
             self.local = self.pick_local();
             cx.log(
                 Level::Info,
-                format!(
-                    "local UDP port {taken} or {}: {message}; hosting on {} instead",
-                    taken + 1,
-                    self.local
-                ),
+                format!("{reason}; hosting on {} instead", self.local),
             );
             cx.state(json!({"session": {"local_port": self.local}}));
             self.open_sockets(cx);
             return true;
         }
         if self.hosting {
-            let reason = format!(
-                "local UDP port {} or {}: {message}",
-                self.local,
-                self.local + 1
-            );
-            if self.phase == Phase::Open {
-                self.bye(cx);
+            self.bye_all(cx);
+            let mut peers = json!({});
+            for peer in self.peers.drain(..).filter(|p| p.open) {
+                peers[peer.ssrc.to_string().as_str()] = Value::Null;
             }
+            cx.state(json!({"session": {"peers": peers}}));
             for key in [SYNC, FEEDBACK, GUARD, WATCH] {
                 cx.cancel_timer(key);
             }
+            self.feedback_armed = false;
+            self.connected = false;
             self.phase = Phase::Idle;
             cx.connection(Connection::Disconnected { reason });
             cx.set_timer(RETRY, self.retry);
@@ -553,11 +717,6 @@ impl Rtp {
             return true;
         }
         let fixed = self.fixed_local.is_some();
-        let reason = format!(
-            "local UDP port {} or {}: {message}",
-            self.local,
-            self.local + 1
-        );
         self.local = self.pick_local();
         self.open_sockets(cx);
         if fixed {
@@ -581,21 +740,31 @@ impl Rtp {
             self.invited(cx, socket, from, data);
             return Vec::new();
         }
-        if from.ip() != self.peer {
+        if !self.hosting && from.ip() != self.target.ip() {
             return Vec::new();
         }
         if session {
-            self.session(cx, socket, data);
+            self.session(cx, socket, from, data);
             return Vec::new();
         }
-        if socket != DATA || !self.is_open() || data.first().is_none_or(|b| b >> 6 != 2) {
+        if socket != DATA || data.first().is_none_or(|b| b >> 6 != 2) {
             return Vec::new();
         }
-        let Some((midi, seq)) = self.decoder.packet(data) else {
+        // The session the core joined has one sender, whatever SSRC it uses.
+        let (hosting, ssrc) = (self.hosting, u32_at(data, 8));
+        let Some(peer) = self.peers.iter_mut().find(|p| {
+            let theirs = p.data == from || (Some(p.ssrc) == ssrc && p.data.ip() == from.ip());
+            p.open && (!hosting || theirs)
+        }) else {
+            return Vec::new();
+        };
+        let Some((midi, seq)) = peer.decoder.packet(data) else {
             return Vec::new();
         };
         cx.alive();
-        self.received_seq = Some(seq);
+        self.heard = peer.control;
+        peer.received_seq = Some(seq);
+        peer.feedback_due = true;
         if !self.feedback_armed {
             self.feedback_armed = true;
             cx.set_timer(FEEDBACK, FEEDBACK_AFTER);
@@ -603,7 +772,14 @@ impl Rtp {
         midi
     }
 
-    fn session(&mut self, cx: &mut Cx, socket: Key, data: &[u8]) {
+    /// The peer at the address of `from` with `ssrc`.
+    fn peer_at(&self, from: SocketAddr, ssrc: u32) -> Option<usize> {
+        self.peers
+            .iter()
+            .position(|p| p.ssrc == ssrc && p.control.ip() == from.ip())
+    }
+
+    fn session(&mut self, cx: &mut Cx, socket: Key, from: SocketAddr, data: &[u8]) {
         let command = [data[2], data[3]];
         match &command {
             b"OK" | b"NO" => {
@@ -627,32 +803,25 @@ impl Rtp {
                 }
                 cx.alive();
                 if socket == CONTROL {
-                    self.peer_ssrc = Some(ssrc);
-                    let name = data
-                        .get(16..)
-                        .map(|n| {
-                            let end = n.iter().position(|&b| b == 0).unwrap_or(n.len());
-                            String::from_utf8_lossy(&n[..end]).into_owned()
-                        })
-                        .unwrap_or_default();
-                    cx.state(json!({"session": {
-                        "peer_name": name,
-                        "peer_ssrc": ssrc,
-                        "peer_address": self.control_addr().to_string(),
-                        "local_port": self.local,
-                    }}));
+                    self.peers = vec![Peer::new(ssrc, peer_name(data), self.target, token)];
+                    let mut session = json!({});
+                    self.describe(&mut session);
+                    cx.state(json!({"session": session}));
                     self.phase = Phase::Data { tries: 1 };
                     let packet = session_packet(b"IN", self.token, self.ssrc, Some(&self.name));
-                    cx.udp_send(DATA, self.data_addr(), packet);
+                    cx.udp_send(DATA, self.target_data(), packet);
                     cx.set_timer(INVITE, INVITE_EVERY);
-                } else {
-                    self.opened(cx);
+                } else if !self.peers.is_empty() {
+                    self.opened(cx, 0);
                 }
             }
             b"BY" => {
-                let ssrc = u32_at(data, 12);
-                let joined = !matches!(self.phase, Phase::Idle | Phase::Listen);
-                if joined && ssrc.is_some() && ssrc == self.peer_ssrc {
+                let Some(at) = u32_at(data, 12).and_then(|ssrc| self.peer_at(from, ssrc)) else {
+                    return;
+                };
+                if self.hosting {
+                    self.remove(cx, at, "the peer ended the session");
+                } else {
                     self.fail(cx, "the peer ended the session".into());
                 }
             }
@@ -660,9 +829,9 @@ impl Rtp {
                 // The core does not take invitations: it is the initiator.
                 if let Some(token) = u32_at(data, 8) {
                     let to = if socket == DATA {
-                        self.data_addr()
+                        self.target_data()
                     } else {
-                        self.control_addr()
+                        self.target
                     };
                     cx.udp_send(socket, to, session_packet(b"NO", token, self.ssrc, None));
                 }
@@ -671,18 +840,19 @@ impl Rtp {
                 let (Some(ssrc), Some(&count)) = (u32_at(data, 4), data.get(8)) else {
                     return;
                 };
-                if self.peer_ssrc.is_some_and(|p| p != ssrc) || !self.is_open() {
+                let Some(at) = self.peer_at(from, ssrc).filter(|at| self.peers[*at].open) else {
                     return;
-                }
+                };
+                let to = self.peers[at].data;
                 let stamps = [u64_at(data, 12), u64_at(data, 20), u64_at(data, 28)];
                 let now = Rtp::stamp(cx);
                 match count {
                     0 => {
                         let Some(t1) = stamps[0] else { return };
                         cx.alive();
-                        self.last_sync = cx.now();
+                        self.peers[at].last_sync = cx.now();
                         let reply = sync_packet(self.ssrc, 1, [t1, now, 0]);
-                        cx.udp_send(DATA, self.data_addr(), reply);
+                        cx.udp_send(DATA, to, reply);
                     }
                     1 => {
                         let (Some(t1), Some(t2)) = (stamps[0], stamps[1]) else {
@@ -696,7 +866,7 @@ impl Rtp {
                         cx.alive();
                         cx.round_trip(now.saturating_sub(t1) / 10);
                         let reply = sync_packet(self.ssrc, 2, [t1, t2, now]);
-                        cx.udp_send(DATA, self.data_addr(), reply);
+                        cx.udp_send(DATA, to, reply);
                     }
                     // The end of an exchange the peer started: our answer's
                     // time came back, so its round trip is the latency.
@@ -713,19 +883,20 @@ impl Rtp {
                 let (Some(ssrc), Some(seq)) = (u32_at(data, 4), u32_at(data, 8)) else {
                     return;
                 };
-                if self.peer_ssrc.is_some_and(|p| p != ssrc) || !self.is_open() {
-                    return;
+                if let Some(at) = self.peer_at(from, ssrc).filter(|at| self.peers[*at].open) {
+                    cx.alive();
+                    self.peers[at].journal.acknowledge((seq >> 16) as u16);
                 }
-                cx.alive();
-                self.journal.acknowledge((seq >> 16) as u16);
             }
             // A bitrate limit (RL) asks a sender to keep under a rate; the
             // core sends only what it is asked to.
-            _ => cx.alive(),
+            _ if self.peers.iter().any(|p| p.control.ip() == from.ip()) => cx.alive(),
+            _ => {}
         }
     }
 
-    /// Send messages; fails with `not_connected` unless the session is open.
+    /// Send messages to every peer; fails with `not_connected` when there is
+    /// none.
     pub(crate) fn send(&mut self, cx: &mut Cx, messages: &[Message]) -> Result<(), CommandError> {
         if !self.is_open() {
             return Err(CommandError::NotConnected);
@@ -739,8 +910,9 @@ impl Rtp {
         Ok(())
     }
 
-    /// Send one RTP packet: the MIDI list (empty for a guard packet) and
-    /// the recovery journal, which then takes in what the list carried.
+    /// Send every peer one RTP packet: the MIDI list (empty for a guard
+    /// packet) and the peer's recovery journal, which then takes in what the
+    /// list carried.
     fn packet(&mut self, cx: &mut Cx, list: &[u8], items: Vec<Item>) {
         let now = cx.now();
         let mut packet = vec![0x80, 0x80 | PAYLOAD_TYPE];
@@ -755,17 +927,24 @@ impl Rtp {
             packet.push(list.len() as u8);
         }
         packet.extend_from_slice(list);
-        packet.extend(self.journal.encode(self.seq, now));
-        self.journal.record(self.seq, now, &items);
+        for peer in self.peers.iter_mut().filter(|p| p.open) {
+            let mut packet = packet.clone();
+            packet.extend(peer.journal.encode(self.seq, now));
+            peer.journal.record(self.seq, now, &items);
+            cx.udp_send(DATA, peer.data, packet);
+        }
         self.seq += 1;
-        cx.udp_send(DATA, self.data_addr(), packet);
     }
 
     /// Leave the session.
     pub(crate) fn stop(&mut self, cx: &mut Cx) {
-        if !matches!(self.phase, Phase::Idle | Phase::Listen) {
-            self.bye(cx);
+        self.bye_all(cx);
+        if self.hosting {
+            for peer in self.peers.iter().filter(|p| p.open) {
+                cx.state(json!({"session": {"peers": {peer.ssrc.to_string(): null}}}));
+            }
         }
+        self.peers.clear();
         self.phase = Phase::Idle;
     }
 
@@ -776,10 +955,11 @@ impl Rtp {
         for key in [INVITE, SYNC, FEEDBACK, RETRY, GUARD, WATCH] {
             cx.cancel_timer(key);
         }
+        self.feedback_armed = false;
+        self.connected = false;
         self.retry = RETRY_MIN;
         cx.connection(Connection::Connecting);
         if self.hosting {
-            self.peer_ssrc = None;
             self.open_sockets(cx);
             self.phase = Phase::Listen;
         } else {
@@ -792,61 +972,52 @@ impl Rtp {
         let (Some(token), Some(ssrc)) = (u32_at(data, 8), u32_at(data, 12)) else {
             return;
         };
-        let refuse = |cx: &mut Cx, ssrc_ours: u32| {
-            cx.udp_send(socket, from, session_packet(b"NO", token, ssrc_ours, None));
-        };
+        let refusal = session_packet(b"NO", token, self.ssrc, None);
         if self.only.is_some_and(|only| only != from.ip()) {
-            refuse(cx, self.ssrc);
+            cx.udp_send(socket, from, refusal);
             return;
         }
-        let joined = matches!(self.phase, Phase::Accepted | Phase::Open);
-        let same_peer = joined && from.ip() == self.peer && Some(ssrc) == self.peer_ssrc;
+        let known = self.peer_at(from, ssrc);
         if socket == CONTROL {
-            if joined && !same_peer {
-                // Another host's: one is in the session already.
-                refuse(cx, self.ssrc);
+            // The same host inviting again restarted: a new session with it.
+            let known = known.or_else(|| self.peers.iter().position(|p| p.control == from));
+            if known.is_none() && self.peers.len() >= MAX_PEERS {
+                cx.udp_send(CONTROL, from, refusal);
                 return;
             }
-            if self.phase == Phase::Open {
-                // The peer invites again (it restarted): a new session.
-                for key in [FEEDBACK, GUARD, WATCH] {
-                    cx.cancel_timer(key);
+            let mut peer = Peer::new(ssrc, peer_name(data), from, token);
+            peer.last_sync = cx.now();
+            match known {
+                Some(at) => {
+                    let old = std::mem::replace(&mut self.peers[at], peer);
+                    if old.open && old.ssrc != ssrc {
+                        cx.state(json!({"session": {"peers": {old.ssrc.to_string(): null}}}));
+                    }
                 }
+                None => self.peers.push(peer),
             }
-            let name = data
-                .get(16..)
-                .map(|n| {
-                    let end = n.iter().position(|&b| b == 0).unwrap_or(n.len());
-                    String::from_utf8_lossy(&n[..end]).into_owned()
-                })
-                .unwrap_or_default();
-            self.peer = from.ip();
-            self.peer_control = from.port();
-            self.peer_data = from.port().wrapping_add(1);
-            self.token = token;
-            self.peer_ssrc = Some(ssrc);
-            self.phase = Phase::Accepted;
             cx.alive();
-            cx.state(json!({"session": {
-                "peer_name": name,
-                "peer_ssrc": ssrc,
-                "peer_address": from.to_string(),
-                "local_port": self.local,
-            }}));
+            if !self.is_open() {
+                let mut session = json!({});
+                self.describe(&mut session);
+                cx.state(json!({"session": session}));
+                cx.set_timer(WATCH, WATCH_EVERY);
+            }
             let ok = session_packet(b"OK", token, self.ssrc, Some(&self.name));
             cx.udp_send(CONTROL, from, ok);
         } else if socket == DATA {
-            if !same_peer || token != self.token {
-                if !same_peer {
-                    refuse(cx, self.ssrc);
-                }
+            let Some(at) = known else {
+                cx.udp_send(DATA, from, refusal);
+                return;
+            };
+            if token != self.peers[at].token {
                 return;
             }
-            self.peer_data = from.port();
+            self.peers[at].data = from;
             let ok = session_packet(b"OK", token, self.ssrc, Some(&self.name));
             cx.udp_send(DATA, from, ok);
-            if self.phase != Phase::Open {
-                self.opened(cx);
+            if !self.peers[at].open {
+                self.opened(cx, at);
             }
         }
     }
@@ -1712,6 +1883,156 @@ mod tests {
             a,
             Action::Connection(Connection::Disconnected { reason }) if reason.contains("synchronised")
         )));
+    }
+
+    /// Another host's invitations on both ports, from 192.0.2.30:7000.
+    fn join_other(rtp: &mut Rtp, now: Millis) -> (SocketAddr, SocketAddr, Vec<Action>) {
+        let control: SocketAddr = "192.0.2.30:7000".parse().unwrap();
+        let data: SocketAddr = "192.0.2.30:7001".parse().unwrap();
+        let invite = session_packet(b"IN", 5, 0x99, Some("Other"));
+        let mut cx = Cx::new(now);
+        rtp.datagram(&mut cx, CONTROL, control, &invite);
+        rtp.datagram(&mut cx, DATA, data, &invite);
+        let a = cx.take();
+        let answers: Vec<_> = sent(&a).into_iter().map(|s| s.2[2..4].to_vec()).collect();
+        assert_eq!(answers, [b"OK", b"OK"]);
+        (control, data, a)
+    }
+
+    fn states(actions: &[Action]) -> Vec<&Value> {
+        let state = |a: &'_ Action| matches!(a, Action::State(_));
+        let found = actions.iter().filter(|a| state(a));
+        found
+            .map(|a| match a {
+                Action::State(s) => s,
+                _ => unreachable!(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn several_hosts_are_in_a_hosted_session_at_once() {
+        let mut rtp = hosted();
+        let (other, other_data, a) = join_other(&mut rtp, 50);
+        assert!(states(&a).iter().any(|s| s["session"]["peers"]["153"]
+            == json!({"name": "Other", "address": "192.0.2.30:7000"})));
+        // The one that joined first stays the one described.
+        assert!(states(&a)
+            .iter()
+            .all(|s| s["session"]["peer_name"] != "Other"));
+
+        // MIDI goes to both, and guard packets until both have it.
+        let mut cx = Cx::new(60);
+        rtp.send(&mut cx, &[Message::Start]).unwrap();
+        let last = (rtp.seq - 1) as u16;
+        let to = |a: Vec<Action>| sent(&a).into_iter().map(|s| s.1).collect::<Vec<_>>();
+        assert_eq!(to(cx.take()), [joiner_data(), other_data]);
+        let feedback = |ssrc: u32, seq: u16| {
+            let mut p = vec![0xFF, 0xFF, b'R', b'S'];
+            p.extend_from_slice(&ssrc.to_be_bytes());
+            p.extend_from_slice(&((seq as u32) << 16).to_be_bytes());
+            p
+        };
+        let mut cx = Cx::new(70);
+        rtp.datagram(&mut cx, CONTROL, joiner(), &feedback(0x1234, last));
+        rtp.timer(&mut cx, GUARD);
+        assert_eq!(to(cx.take()).len(), 2, "one host has it, the other may not");
+        let mut cx = Cx::new(80);
+        rtp.datagram(&mut cx, CONTROL, other, &feedback(0x99, last));
+        rtp.timer(&mut cx, GUARD);
+        assert!(to(cx.take()).is_empty(), "both have it");
+
+        // Each host's MIDI is received, its packets counted apart.
+        for (from, control, ssrc) in [
+            (joiner_data(), joiner(), 0x1234u32),
+            (other_data, other, 0x99),
+        ] {
+            let mut p = vec![0x80, 0x61, 0, 1, 0, 0, 0, 0];
+            p.extend_from_slice(&ssrc.to_be_bytes());
+            p.extend_from_slice(&[3, 0x90, 60, 100]);
+            let mut cx = Cx::new(90);
+            assert_eq!(rtp.datagram(&mut cx, DATA, from, &p), [0x90, 60, 100]);
+            assert_eq!(rtp.source(), control);
+        }
+        let mut cx = Cx::new(1090);
+        rtp.timer(&mut cx, FEEDBACK);
+        assert_eq!(to(cx.take()), [joiner(), other], "feedback to each");
+
+        // One leaving does not end the session; the last one leaving does.
+        let mut cx = Cx::new(1100);
+        let bye = session_packet(b"BY", 77, 0x1234, None);
+        rtp.datagram(&mut cx, CONTROL, joiner(), &bye);
+        let a = cx.take();
+        let ended = |a: &[Action]| {
+            a.iter()
+                .any(|a| matches!(a, Action::Connection(Connection::Disconnected { .. })))
+        };
+        assert!(!ended(&a) && rtp.is_open());
+        assert!(states(&a)
+            .iter()
+            .any(|s| s["session"]["peers"] == json!({"4660": null})
+                && s["session"]["peer_name"] == "Other"));
+        let mut cx = Cx::new(1110);
+        let bye = session_packet(b"BY", 5, 0x99, None);
+        rtp.datagram(&mut cx, CONTROL, other, &bye);
+        assert!(ended(&cx.take()));
+    }
+
+    #[test]
+    fn a_silent_host_leaves_a_shared_session_alone() {
+        let mut rtp = hosted();
+        let (other, other_data, _) = join_other(&mut rtp, 50);
+        let mut cx = Cx::new(80_000);
+        rtp.datagram(&mut cx, DATA, other_data, &sync_packet(0x99, 0, [1, 0, 0]));
+        let mut cx = Cx::new(20 + PEER_SYNC_TIMEOUT);
+        rtp.timer(&mut cx, WATCH);
+        let a = cx.take();
+        let s = sent(&a);
+        assert_eq!((s.len(), s[0].1, &s[0].2[2..4]), (1, joiner(), &b"BY"[..]));
+        assert!(rtp.is_open());
+        // A host that restarted joins anew, whatever its SSRC.
+        let mut cx = Cx::new(120_000);
+        let again = session_packet(b"IN", 6, 0x9A, Some("Other"));
+        rtp.datagram(&mut cx, CONTROL, other, &again);
+        assert_eq!(rtp.peers.len(), 1);
+    }
+
+    #[test]
+    fn a_hosted_session_is_advertised_while_both_ports_are_open() {
+        let mut rtp = Rtp::host_anywhere(None, "FOH", 9).advertised(true);
+        let mut cx = Cx::new(0);
+        rtp.start(&mut cx);
+        rtp.socket_open(&mut cx, CONTROL);
+        let advertised = |a: &[Action]| {
+            a.iter().find_map(|a| match a {
+                Action::Advertise {
+                    service,
+                    name,
+                    port,
+                    ..
+                } => Some((*service, name.clone(), *port)),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            advertised(&cx.take()),
+            None,
+            "the data port is not open yet"
+        );
+        let mut cx = Cx::new(1);
+        rtp.socket_open(&mut cx, DATA);
+        let service = ("_apple-midi._udp.local.", "FOH".to_string(), 5004);
+        assert_eq!(advertised(&cx.take()), Some(service));
+        let mut cx = Cx::new(2);
+        rtp.socket_error(&mut cx, DATA, "gone");
+        assert!(cx.take().contains(&Action::Withdraw { key: CONTROL }));
+
+        let mut quiet = Rtp::host(5004, None, "FOH", 9).advertised(false);
+        let mut cx = Cx::new(0);
+        quiet.start(&mut cx);
+        quiet.socket_open(&mut cx, CONTROL);
+        quiet.socket_open(&mut cx, DATA);
+        assert_eq!(advertised(&cx.take()), None);
     }
 
     #[test]

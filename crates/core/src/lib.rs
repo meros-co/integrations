@@ -40,6 +40,8 @@
     allow(dead_code, unused_imports, unused_variables)
 )]
 
+#[cfg(any(feature = "generic-midi", feature = "midi-show-control"))]
+mod advertise;
 pub mod catalog;
 mod digest;
 mod discovery;
@@ -360,6 +362,8 @@ impl Core {
                 shared_tcp: Default::default(),
                 http: http::HttpClients::new().map_err(std::io::Error::other)?,
                 streams: Default::default(),
+                #[cfg(any(feature = "generic-midi", feature = "midi-show-control"))]
+                advertiser: Default::default(),
             }),
             closing: AtomicBool::new(false),
             in_flight: Arc::new(AtomicUsize::new(0)),

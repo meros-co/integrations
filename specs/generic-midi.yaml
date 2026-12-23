@@ -87,6 +87,8 @@ settings:
                   description: "With link rtp or rtp_host, the name the core gives itself in the RTP-MIDI session, which the other host shows." }
   local_port: { type: int, min: 1024, max: 65534, label: Local RTP port,
                 description: "The local control port (the data port is the next): with link rtp leave unset to pick a free one at random; with link rtp_host the hosted session's port; unset, 5004, or another free pair when that is taken (session.local_port says which)." }
+  advertise: { type: bool, default: true, label: Advertise session,
+               description: "With link rtp_host, advertise the session over Bonjour (_apple-midi._udp) under the session name, so other hosts list it. Off hosts it unadvertised; they then add the core's address and port by hand." }
   device_id: { type: int, min: 0, max: 127, default: 127, label: Device ID,
                description: "The device ID MTC full messages and MMC commands go to when a command does not give one; 127 is all-call." }
   realtime_events: { type: bool, default: false, label: Real-time events,
@@ -349,8 +351,10 @@ state:
   link:                          { type: string, description: "rtp, rtp_host or port" }
   session.peer_name:             { type: string, description: "With link rtp or rtp_host, the name the other host gives itself in the session" }
   session.peer_ssrc:             { type: int, description: "With link rtp or rtp_host, the other host's RTP synchronization source" }
-  session.peer_address:          { type: string, description: "With link rtp or rtp_host, the other host's control port as ip:port (hosting: the host that joined)" }
+  session.peer_address:          { type: string, description: "With link rtp or rtp_host, the other host's control port as ip:port (hosting: the one of the hosts in the session that joined first, as for peer_name and peer_ssrc; session.peers has all)" }
   session.local_port:            { type: int, description: "With link rtp or rtp_host, the core's control port (its data port is the next)" }
+  session.peers.*.name: { type: string, description: "With link rtp_host, each host now in the session, keyed by its RTP synchronization source: the name it gives itself" }
+  session.peers.*.address: { type: string, description: "With link rtp_host, that host's control port as ip:port" }
   received_count:                { type: int, description: "MIDI messages received since the device was opened" }
   channels.*.notes.*.on:         { type: bool, description: "Whether the note (key: note number) on the channel (key: 1 to 16) is on: the last note on with velocity above 0 and no note off, all notes off or all sound off since" }
   channels.*.notes.*.velocity:   { type: int, description: "The velocity of the note's last note on, or the release velocity of its last note off (0 for a note on with velocity 0)" }
@@ -421,9 +425,11 @@ quirks:
     text: >
       Over RTP-MIDI the core joins a session another host offers (link rtp: macOS Audio MIDI Setup's network
       session, rtpMIDI on Windows, a network MIDI interface) or hosts one for the device to join (link
-      rtp_host, on local_port). A hosted session is not advertised over Bonjour, as the core has no mDNS
-      responder: the joining host adds the core's address and port by hand (Audio MIDI Setup's Directory).
-      One host is in a hosted session at a time; another's invitation is refused until it leaves.
+      rtp_host, on local_port). A hosted session is advertised over Bonjour under its name unless advertise is off (or
+      the core is bound to a loopback address); a host that does not see it adds the core's address and port
+      by hand (Audio MIDI Setup's Directory). Up to 32 hosts may be in a hosted session at once: MIDI goes to
+      all of them, and what any of them sends is received as this one device's. The device is connected while
+      at least one is in it.
       Every packet the core sends carries a recovery journal (RFC 6295: every channel and system chapter,
       the checkpoint moved by the peer's receiver feedback), and guard packets follow MIDI until the peer has
       it, so a peer that loses packets repairs them. The system journal holds at most 1023 bytes (its LENGTH
