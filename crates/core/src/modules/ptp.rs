@@ -200,6 +200,9 @@ fn timestamp(d: &[u8]) -> Option<(u64, u32)> {
     Some((seconds, nanos))
 }
 
+/// TAI - UTC in seconds since 2017, for a grandmaster that does not know it.
+const DEFAULT_UTC_OFFSET: i16 = 37;
+
 /// An Announce message's body (1588-2008 §13.5).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Announce {
@@ -491,15 +494,21 @@ impl Ptp {
         self.report_due(cx, domain, &key, now);
     }
 
-    /// The host clock's offset from the PTP time a Sync carried, with the
-    /// grandmaster's UTC offset when its timescale is PTP.
+    /// The host clock's offset from the PTP time a Sync carried, when the
+    /// grandmaster's timescale is PTP: with the UTC offset it announces if it
+    /// says that is valid, and otherwise with the one in force since 2017.
     fn origin(port: &mut Port, (seconds, nanos): (u64, u32), correction_ns: f64, received: Millis) {
         let ptp_ms = seconds as f64 * 1000.0 + f64::from(nanos) / 1e6 + correction_ns / 1e6;
         port.figures
             .insert("origin".into(), json!(format!("{seconds}.{nanos:09}")));
         let utc_ms = match &port.announce {
             Some((_, a)) if a.flags & 0x0008 != 0 => {
-                Some(ptp_ms - f64::from(a.current_utc_offset) * 1000.0)
+                let offset = if a.flags & 0x0004 != 0 {
+                    a.current_utc_offset
+                } else {
+                    DEFAULT_UTC_OFFSET
+                };
+                Some(ptp_ms - f64::from(offset) * 1000.0)
             }
             _ => None,
         };
@@ -920,6 +929,46 @@ mod tests {
             s["domains"]["0"]["ports"]["00-1D-C1-FF-FE-0A-1B-2C:1"]["sync"]["missed"],
             1
         );
+    }
+
+    /// The host's offset from a one-step Sync at 1700000037.5 s, received at
+    /// 1700000000.503 s, under an Announce with these flags and UTC offset.
+    fn host_offset(m: &mut Ptp, flags: u16, utc_offset: i16) -> Value {
+        m.command(&mut Cx::new(0), 1, "reset", &Params::new());
+        let mut announce = announce_body(128, 6, GM);
+        announce[10..12].copy_from_slice(&utc_offset.to_be_bytes());
+        heard(
+            m,
+            0,
+            0,
+            [10, 0, 0, 1],
+            &message(ANNOUNCE, 0, flags, GM, 1, 1, &announce),
+        );
+        let mut body = vec![0x00, 0x00];
+        body.extend(1_700_000_037u32.to_be_bytes());
+        body.extend(500_000_000u32.to_be_bytes());
+        let a = heard(
+            m,
+            100,
+            1_700_000_000_503,
+            [10, 0, 0, 1],
+            &message(SYNC, 0, 0, GM, 7, -3, &body),
+        );
+        let s = state(&a);
+        s["domains"]["0"]["ports"]["00-1D-C1-FF-FE-0A-1B-2C:1"]["sync"]["host_offset_ms"].clone()
+    }
+
+    #[test]
+    fn the_announced_utc_offset_counts_only_when_it_is_valid() {
+        let mut m = module(json!({"report_interval_ms": 0}));
+        // PTP timescale and a valid offset: what the clock announces.
+        assert_eq!(host_offset(&mut m, 0x000C, 37), 3.0);
+        assert_eq!(host_offset(&mut m, 0x000C, 38), 1003.0);
+        // Not flagged valid, as a clock that does not know it sends 0: 37 s.
+        assert_eq!(host_offset(&mut m, 0x0008, 0), 3.0);
+        assert_eq!(host_offset(&mut m, 0x0008, 12), 3.0);
+        // An arbitrary timescale has no UTC.
+        assert!(host_offset(&mut m, 0x0004, 37).is_null());
     }
 
     #[test]
