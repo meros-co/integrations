@@ -7,9 +7,14 @@
 //! A [`TallyHub`] opens each switcher once in a core of its own, however
 //! many keys watch it, and keeps every key's light current from the
 //! switchers' state. It only receives: it never sends tally anywhere.
+//!
+//! What counts as on program or preview is worked out in one place
+//! ([`compute`] and [`Switcher`]), which a consumer that keeps its own
+//! switchers can use without a hub.
+//!
 //! Built with the `tally` feature, which builds in the six integrations.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -44,8 +49,8 @@ pub const SPECS: [&str; 6] = [
     rename_all_fields = "camelCase"
 )]
 pub enum TallySource {
-    /// A Blackmagic ATEM: the key is source `input` on M/E `me`. `port`
-    /// is the switcher's UDP port when it is not 9910.
+    /// A Blackmagic ATEM: the key is source `input` on M/E `me`, keyers
+    /// included. `port` is the switcher's UDP port when it is not 9910.
     Atem {
         host: String,
         #[serde(default)]
@@ -72,7 +77,8 @@ pub enum TallySource {
         password: String,
         name: String,
     },
-    /// A NewTek TriCaster: the key is source `input` (INPUT1, ...).
+    /// A NewTek TriCaster: the key is source `input` (INPUT1, ...; case
+    /// does not matter) on program through any layer.
     Tricaster { host: String, input: String },
     /// TSL UMD (3.1, 4.0, 5.0) sent to this device on UDP `port` by the
     /// switcher at `host` (each switcher is its own device in the core):
@@ -127,62 +133,15 @@ impl TallySource {
 
     /// The key's light from the switcher's state (the core's JSON).
     pub fn light(&self, state: &Value) -> Light {
-        let on = |program: bool, preview: bool| {
-            if program {
-                Light::Program
-            } else if preview {
-                Light::Preview
-            } else {
-                Light::Off
-            }
-        };
         match self {
             TallySource::Atem { me, input, .. } => {
-                let m = &state["mes"][me.to_string()];
-                on(
-                    m["program"].as_i64() == Some(*input),
-                    m["preview"].as_i64() == Some(*input),
-                )
+                atem(state).light(&me.to_string(), &input.to_string())
             }
-            // vMix's TALLY digits count an input on program as an overlay or
-            // a stinger too; until the first TALLY line arrives, the active
-            // and preview inputs stand in for them.
-            TallySource::Vmix { input, .. } if state["tally"].is_object() => {
-                let t = &state["tally"][input.to_string()];
-                on(
-                    t["program"].as_bool() == Some(true),
-                    t["preview"].as_bool() == Some(true),
-                )
-            }
-            TallySource::Vmix { input, .. } => on(
-                state["program"].as_i64() == Some(*input),
-                state["preview"].as_i64() == Some(*input),
-            ),
+            TallySource::Vmix { input, .. } => vmix(state).light("1", &input.to_string()),
             TallySource::Tricaster { input, .. } => {
-                let is = |k: &str| {
-                    state["switcher"][k]
-                        .as_str()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(input))
-                };
-                on(is("program"), is("preview"))
+                tricaster(state).light("main", &input.to_ascii_lowercase())
             }
-            TallySource::Obs { name, .. } => {
-                let shows = |scene_key: &str| {
-                    let Some(scene) = state[scene_key].as_str() else {
-                        return false;
-                    };
-                    scene == name
-                        || state["scene_items"][scene]
-                            .as_object()
-                            .is_some_and(|items| {
-                                items.values().any(|i| {
-                                    i["source"].as_str() == Some(name)
-                                        && i["enabled"].as_bool() != Some(false)
-                                })
-                            })
-                };
-                on(shows("program_scene"), shows("preview_scene"))
-            }
+            TallySource::Obs { name, .. } => obs(state).light("1", name),
             TallySource::Tsl { screen, index, .. } => {
                 let d = &state["screens"][screen.to_string()]["displays"][index.to_string()];
                 let colors: Vec<&str> = [&d["tally"]["lh"], &d["tally"]["text"], &d["tally"]["rh"]]
@@ -191,10 +150,11 @@ impl TallySource {
                     .collect();
                 // TSL 3.1/4.0 carry four on/off lamps: 1 program, 2 preview.
                 let lamp = |n: &str| d["lamps"][n].as_bool() == Some(true);
-                on(
-                    colors.contains(&"red") || lamp("1"),
-                    colors.contains(&"green") || lamp("2"),
-                )
+                SourceTally {
+                    program: colors.contains(&"red") || lamp("1"),
+                    preview: colors.contains(&"green") || lamp("2"),
+                }
+                .light()
             }
             TallySource::TallyArbiter { device_id, .. } => {
                 // The device the listener registered as (an id), else the
@@ -214,10 +174,7 @@ impl TallySource {
                         })
                         .unwrap_or(&Value::Null),
                 };
-                on(
-                    d["program"].as_bool() == Some(true),
-                    d["preview"].as_bool() == Some(true),
-                )
+                reported(d).light()
             }
         }
     }
@@ -272,6 +229,160 @@ impl TallySource {
             settings,
             monitor: true,
         }
+    }
+}
+
+/// A source id, which some switchers report as a number.
+fn id_of(value: &Value) -> Option<String> {
+    match value {
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn lower(value: &Value) -> Option<String> {
+    id_of(value).map(|s| s.to_ascii_lowercase())
+}
+
+fn flag(value: &Value) -> bool {
+    value.as_bool() == Some(true)
+}
+
+fn keys(value: &Value) -> impl Iterator<Item = &String> {
+    value.as_object().into_iter().flat_map(|m| m.keys())
+}
+
+/// One source's tally as a device reports it.
+fn reported(t: &Value) -> SourceTally {
+    SourceTally {
+        program: flag(&t["program"]),
+        preview: flag(&t["preview"]),
+    }
+}
+
+/// The switcher's own tally, once it has sent one.
+fn own_tally(state: &Value) -> Option<BTreeMap<String, SourceTally>> {
+    let list = state["tally"].as_object()?;
+    Some(
+        list.iter()
+            .map(|(id, t)| (id.to_ascii_lowercase(), reported(t)))
+            .collect(),
+    )
+}
+
+/// An ATEM: its own tally, each M/E's buses and keyers, and the DSKs. M/E 1
+/// is there before any state.
+fn atem(state: &Value) -> Switcher {
+    let mes = &state["mes"];
+    let key = |k: &Value| Key {
+        on_air: flag(&k["on_air"]),
+        fill: id_of(&k["fill_source"]),
+    };
+    let one = "1".to_string();
+    Switcher {
+        tally: own_tally(state),
+        mix_effects: keys(mes)
+            .chain([&one])
+            .map(|id| {
+                let m = &mes[id];
+                let me = MixEffect {
+                    program: id_of(&m["program"]),
+                    preview: id_of(&m["preview"]),
+                    keyers: keys(&m["usk"]).map(|k| key(&m["usk"][k])).collect(),
+                    layers: Vec::new(),
+                };
+                (id.clone(), me)
+            })
+            .collect(),
+        dsks: keys(&state["dsks"])
+            .map(|k| key(&state["dsks"][k]))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// vMix: its TALLY digits, which count an input on program as an overlay or
+/// a stinger too; until the first TALLY line arrives, the active and preview
+/// inputs stand in for them.
+fn vmix(state: &Value) -> Switcher {
+    Switcher {
+        tally: own_tally(state),
+        mix_effects: BTreeMap::from([(
+            "1".to_string(),
+            MixEffect {
+                program: id_of(&state["program"]),
+                preview: id_of(&state["preview"]),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    }
+}
+
+/// A TriCaster's main switcher: its own tally, its rows (else the switcher
+/// dictionary's main sources) and its keys, which are downstream. It reports
+/// the main sources in upper case and its tally in lower case.
+fn tricaster(state: &Value) -> Switcher {
+    let main = &state["switchers"]["main"];
+    let row = |row: &str, name: &str| {
+        lower(&main["rows"][row]["source"]).or_else(|| lower(&state["switcher"][name]))
+    };
+    Switcher {
+        tally: own_tally(state),
+        mix_effects: BTreeMap::from([(
+            "main".to_string(),
+            MixEffect {
+                program: row("a", "program"),
+                preview: row("b", "preview"),
+                ..Default::default()
+            },
+        )]),
+        dsks: (1..=4)
+            .map(|n| {
+                let layer = &main["layers"][format!("dsk{n}")];
+                let overlay = &state["switcher"]["overlays"][(n - 1).to_string()];
+                Key {
+                    on_air: flag(&layer["on_air"]),
+                    fill: lower(&layer["source"]).or_else(|| lower(&overlay["source"])),
+                }
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// OBS: its scenes are the sources of one M/E, and the sources a scene shows
+/// are layers over it.
+fn obs(state: &Value) -> Switcher {
+    let shown = |scene: &Value| -> Vec<String> {
+        let items = &state["scene_items"][scene.as_str().unwrap_or_default()];
+        keys(items)
+            .map(|k| &items[k])
+            .filter(|i| i["enabled"].as_bool() != Some(false))
+            .filter_map(|i| i["source"].as_str().map(String::from))
+            .collect()
+    };
+    let (program, preview) = (&state["program_scene"], &state["preview_scene"]);
+    let live = shown(program).into_iter().map(|s| Layer {
+        live: Some(s),
+        staged: None,
+    });
+    let staged = shown(preview).into_iter().map(|s| Layer {
+        live: None,
+        staged: Some(s),
+    });
+    Switcher {
+        mix_effects: BTreeMap::from([(
+            "1".to_string(),
+            MixEffect {
+                program: id_of(program),
+                preview: id_of(preview),
+                keyers: Vec::new(),
+                layers: live.chain(staged).collect(),
+            },
+        )]),
+        ..Default::default()
     }
 }
 
@@ -376,11 +487,19 @@ impl TallyHub {
         sources: Vec<(String, TallySource)>,
         options: CoreOptions,
     ) -> Result<TallyHub, String> {
+        TallyHub::open(sources, options, TallySource::request)
+    }
+
+    fn open(
+        sources: Vec<(String, TallySource)>,
+        options: CoreOptions,
+        request: impl Fn(&TallySource, &Core) -> OpenRequest,
+    ) -> Result<TallyHub, String> {
         let core = Core::with_options(options.devices(SPECS)).map_err(|e| format!("tally: {e}"))?;
         let mut opened: HashMap<String, Result<DeviceId, String>> = HashMap::new();
         let mut entries = Vec::new();
         for (key, source) in sources {
-            let request = source.request(&core);
+            let request = request(&source, &core);
             let same = crate::value::to_value(&request)
                 .map(|v| v.to_string())
                 .unwrap_or_default();
@@ -697,6 +816,206 @@ mod tests {
             .all(|s| s.light == Light::Off && s.error.is_none()));
         assert_eq!(hub.light("k0"), Light::Off);
         assert_eq!(hub.light("unknown"), Light::Off);
+        hub.close();
+    }
+
+    fn on_atem(me: u32, input: i64) -> TallySource {
+        TallySource::Atem {
+            host: "a".into(),
+            port: None,
+            me,
+            input,
+        }
+    }
+
+    #[test]
+    fn an_atem_s_own_tally_decides_for_its_first_m_e() {
+        // Input 3 is keyed over input 1.
+        let state = json!({
+            "mes": {"1": {"program": 1, "preview": 2}, "2": {"program": 3, "preview": 1}},
+            "tally": {
+                "1": {"program": true, "preview": false},
+                "2": {"program": false, "preview": true},
+                "3": {"program": true, "preview": false},
+                "4": {"program": false, "preview": false},
+            },
+        });
+        for (input, light) in [
+            (1, Light::Program),
+            (2, Light::Preview),
+            (3, Light::Program),
+            (4, Light::Off),
+            (5, Light::Off),
+        ] {
+            assert_eq!(on_atem(1, input).light(&state), light, "input {input}");
+        }
+        // Its other M/Es go by their own buses.
+        assert_eq!(on_atem(2, 3).light(&state), Light::Program);
+        assert_eq!(on_atem(2, 1).light(&state), Light::Preview);
+        assert_eq!(on_atem(2, 2).light(&state), Light::Off);
+    }
+
+    #[test]
+    fn atem_keyers_count_on_every_m_e_and_dsks_on_the_first() {
+        // As before the first tally arrives.
+        let state = json!({
+            "mes": {
+                "1": {"program": 1, "preview": 2, "usk": {
+                    "1": {"on_air": true, "fill_source": 3},
+                    "2": {"on_air": false, "fill_source": 4},
+                }},
+                "2": {"program": 5, "preview": 6, "usk": {
+                    "1": {"on_air": true, "fill_source": 7},
+                    "2": {"on_air": false, "fill_source": 8},
+                }},
+            },
+            "dsks": {"1": {"on_air": true, "fill_source": 9}, "2": {"on_air": false, "fill_source": 10}},
+        });
+        for (me, lit) in [(1, [1, 3, 9]), (2, [5, 7, 0])] {
+            for input in 1..=10 {
+                let light = on_atem(me, input).light(&state);
+                assert_eq!(
+                    light == Light::Program,
+                    lit.contains(&input),
+                    "M/E {me} input {input}: {light:?}"
+                );
+            }
+        }
+        assert_eq!(on_atem(1, 2).light(&state), Light::Preview);
+        assert_eq!(on_atem(2, 6).light(&state), Light::Preview);
+    }
+
+    #[test]
+    fn a_tricaster_s_layers_light_its_sources() {
+        let on = |input: &str, state: &Value| {
+            TallySource::Tricaster {
+                host: "t".into(),
+                input: input.into(),
+            }
+            .light(state)
+        };
+        // Before its tally list: the main row, and its keys that are on.
+        let mut state = json!({
+            "switcher": {
+                "program": "INPUT1", "preview": "INPUT2",
+                "overlays": {"0": {"source": "GFX1"}, "1": {"source": "GFX2"}},
+            },
+            "switchers": {"main": {"layers": {
+                "dsk1": {"on_air": true},
+                "dsk2": {"on_air": false},
+                "dsk3": {"on_air": true, "source": "ddr2"},
+            }}},
+        });
+        assert_eq!(on("INPUT1", &state), Light::Program);
+        assert_eq!(on("Input2", &state), Light::Preview);
+        assert_eq!(on("GFX1", &state), Light::Program);
+        assert_eq!(on("GFX2", &state), Light::Off);
+        assert_eq!(on("DDR2", &state), Light::Program);
+        // Its list then decides, layers included, whatever the case.
+        state["tally"] = json!({
+            "input3": {"program": true, "preview": false},
+            "ddr1": {"program": false, "preview": true},
+        });
+        assert_eq!(on("INPUT3", &state), Light::Program);
+        assert_eq!(on("Ddr1", &state), Light::Preview);
+        assert_eq!(on("INPUT1", &state), Light::Off, "missing from the list");
+    }
+
+    /// A hub on a simulated TriCaster (the web port is fixed, so the test
+    /// opens it on another): the switcher dictionary decides until the
+    /// tally list is there, then the list does, layers included.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hub_follows_a_tricaster_s_tally_list() {
+        use futures_util::SinkExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let listed = Arc::new(AtomicBool::new(false));
+        let changed = Arc::new(Notify::new());
+        let (has_list, notify) = (listed.clone(), changed.clone());
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let (has_list, notify) = (has_list.clone(), notify.clone());
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = tcp.peek(&mut buf).await.unwrap_or(0);
+                    if String::from_utf8_lossy(&buf[..n]).contains("/v1/change_notifications") {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                            return;
+                        };
+                        notify.notified().await;
+                        let tally = tokio_tungstenite::tungstenite::Message::text("tally");
+                        let _ = ws.send(tally).await;
+                        // Stays open until the hub closes it.
+                        while let Some(Ok(_)) = futures_util::StreamExt::next(&mut ws).await {}
+                        return;
+                    }
+                    let mut head = Vec::new();
+                    while let Ok(n @ 1..) = tcp.read(&mut buf).await {
+                        head.extend_from_slice(&buf[..n]);
+                        while let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let request = String::from_utf8_lossy(&head[..end]).into_owned();
+                            head.drain(..end + 4);
+                            let target = request.split(' ').nth(1).unwrap_or("");
+                            let (status, body) = match target {
+                                "/v1/live" => (200, "true"),
+                                "/v1/dictionary?key=switcher" => (
+                                    200,
+                                    r#"<switcher_update main_source="INPUT1" preview_source="INPUT2"/>"#,
+                                ),
+                                "/v1/dictionary?key=tally" if has_list.load(Ordering::SeqCst) => (
+                                    200,
+                                    r#"<tally><column name="input1" index="0" on_pgm="true" on_prev="false"/><column name="input2" index="1" on_pgm="false" on_prev="false"/><column name="ddr1" index="16" on_pgm="true" on_prev="false"/></tally>"#,
+                                ),
+                                _ => (404, ""),
+                            };
+                            let reply = format!(
+                                "HTTP/1.1 {status} X\r\ncontent-type: text/xml\r\ncontent-length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            if tcp.write_all(reply.as_bytes()).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let keyed = ["INPUT1", "INPUT2", "DDR1"]
+            .map(|input| {
+                let source = TallySource::Tricaster {
+                    host: "127.0.0.1".into(),
+                    input: input.into(),
+                };
+                (input.to_string(), source)
+            })
+            .to_vec();
+        let hub = TallyHub::open(keyed, loopback(), |source, core| OpenRequest {
+            port: Some(port),
+            ..source.request(core)
+        })
+        .unwrap();
+        let until = |what: &str, lights: [Light; 3]| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while ["INPUT1", "INPUT2", "DDR1"].map(|k| hub.light(k)) != lights {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{what}: {:?}",
+                    hub.status()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        until("the main row", [Light::Program, Light::Preview, Light::Off]);
+        listed.store(true, Ordering::SeqCst);
+        changed.notify_one();
+        until(
+            "the list, with a player on a layer",
+            [Light::Program, Light::Off, Light::Program],
+        );
         hub.close();
     }
 }
