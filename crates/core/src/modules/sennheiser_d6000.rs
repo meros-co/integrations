@@ -38,7 +38,10 @@ const LIFETIME_S: u64 = 20;
 /// Renew at a third of the lifetime, so two lost datagrams are survivable.
 const RENEW_EVERY: Millis = LIFETIME_S * 1000 / 3;
 const SILENCE_TIMEOUT: Millis = 15_000;
+/// The first wait before reconnecting; each one after it is twice as long, up
+/// to `RECONNECT_MAX`, until the receiver answers.
 const RECONNECT_AFTER: Millis = 5_000;
+const RECONNECT_MAX: Millis = 60_000;
 const REPLY_WAIT: Millis = 1_000;
 
 /// "310 – subscription terminated", sent when a lifetime or count expires.
@@ -102,6 +105,13 @@ pub(crate) struct D6000 {
     liveness: Option<(u64, Millis)>,
     connected: bool,
     open: bool,
+    /// The wait before the next reconnection.
+    reconnect_after: Millis,
+    /// The first attempt, which asks for everything, has been made.
+    sought: bool,
+    /// Read the settings when the receiver answers: an attempt after the
+    /// first left them out.
+    settings_due: bool,
     next_xid: u64,
     pending: Vec<Pending>,
     /// The last on-change counter seen, per receiver channel (0 for /sys).
@@ -126,6 +136,9 @@ impl D6000 {
             liveness: None,
             connected: false,
             open: false,
+            reconnect_after: RECONNECT_AFTER,
+            sought: false,
+            settings_due: false,
             next_xid: 1,
             pending: Vec::new(),
             counters: BTreeMap::new(),
@@ -156,10 +169,13 @@ impl D6000 {
         cx.connection(Connection::Disconnected {
             reason: reason.into(),
         });
-        cx.set_timer(RECONNECT, RECONNECT_AFTER);
+        cx.set_timer(RECONNECT, self.reconnect_after);
+        self.reconnect_after = (self.reconnect_after * 2).min(RECONNECT_MAX);
     }
 
-    /// Both subscriptions, and identity and settings until connected. Opened
+    /// Both subscriptions, and identity until connected. The first attempt also
+    /// reads the settings; later ones to a receiver that has not answered
+    /// leave them until it does, to send an absent one little. Opened
     /// for commands only, the liveness query instead: an unsubscribed receiver
     /// sends nothing, so without it a lost device could not be told from an
     /// idle one.
@@ -178,10 +194,20 @@ impl D6000 {
             for message in identity_messages() {
                 self.send(cx, &message);
             }
-            self.read_system(cx);
-            for ch in 1..=self.channels {
-                self.read_channel(cx, ch);
+            if self.sought {
+                self.settings_due = true;
+            } else {
+                self.sought = true;
+                self.read_settings(cx);
             }
+        }
+    }
+
+    /// Every setting no subscription reports.
+    fn read_settings(&self, cx: &mut Cx) {
+        self.read_system(cx);
+        for ch in 1..=self.channels {
+            self.read_channel(cx, ch);
         }
     }
 
@@ -1049,7 +1075,11 @@ impl Module for D6000 {
         cx.alive();
         if !self.connected {
             self.connected = true;
+            self.reconnect_after = RECONNECT_AFTER;
             cx.connection(Connection::Connected);
+            if std::mem::take(&mut self.settings_due) {
+                self.read_settings(cx);
+            }
         }
 
         let Ok(message) = serde_json::from_slice::<Value>(data) else {
@@ -1406,6 +1436,49 @@ mod tests {
         assert!(sent(&a)
             .iter()
             .any(|m| m.pointer("/device/identity").is_some()));
+    }
+
+    #[test]
+    fn an_absent_receiver_is_asked_little_and_less_and_less_often() {
+        let mut d = D6000::for_device(device(), 2);
+        let mut cx = Cx::new(0);
+        d.start(&mut cx);
+        // A renewal before any answer, then every reconnection: both
+        // subscriptions and identity, no settings.
+        let mut cx = Cx::new(RENEW_EVERY);
+        d.timer(&mut cx, RENEW);
+        assert_eq!(sent(&cx.take()).len(), 3);
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            let mut cx = Cx::new(20_000);
+            d.timer(&mut cx, SILENCE);
+            waits.extend(cx.take().iter().find_map(|a| match a {
+                Action::SetTimer {
+                    key: RECONNECT,
+                    after,
+                } => Some(*after),
+                _ => None,
+            }));
+            let mut cx = Cx::new(20_000);
+            d.timer(&mut cx, RECONNECT);
+            assert_eq!(sent(&cx.take()).len(), 3);
+        }
+        assert_eq!(waits, [5_000, 10_000, 20_000, 40_000, 60_000, 60_000]);
+
+        // It answers: its settings are read, once.
+        let hello = json!({"osc": {"state": {"subscribe": []}}});
+        let read = sent(&feed(&mut d, 30_000, hello.clone()));
+        for p in ["/sys/booster", "/rx1/encryption", "/rx2/encryption"] {
+            assert!(read.iter().any(|m| m.pointer(p).is_some()), "{p}");
+        }
+        assert!(sent(&feed(&mut d, 30_001, hello)).is_empty());
+        // And the next loss is retried quickly again.
+        let mut cx = Cx::new(50_000);
+        d.timer(&mut cx, SILENCE);
+        assert!(cx.take().contains(&Action::SetTimer {
+            key: RECONNECT,
+            after: RECONNECT_AFTER
+        }));
     }
 
     #[test]
