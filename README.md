@@ -37,7 +37,10 @@ for a consumer that needs to know whether each of its own cameras or streams
 is on program or preview. It builds in the ATEM, vMix, OBS Studio,
 TriCaster, TSL UMD listener and Tally Arbiter integrations, opens each
 switcher once however many cameras or streams watch it, and only receives
-tally.
+tally. Keyers, layers and overlays count as the switcher reports them, and a
+disconnected switcher lights nothing. A consumer that keeps its own switchers
+can give them to `tally::compute`, which also follows a program from one
+switcher into another.
 
 **When building**, name the integrations to build in. Every other
 integration, with its spec, code, discovery and dependencies, is left out:

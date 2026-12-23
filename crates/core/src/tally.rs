@@ -6,7 +6,8 @@
 //!
 //! A [`TallyHub`] opens each switcher once in a core of its own, however
 //! many keys watch it, and keeps every key's light current from the
-//! switchers' state. It only receives: it never sends tally anywhere.
+//! switchers' state. A switcher that is not connected lights nothing. It
+//! only receives: it never sends tally anywhere.
 //!
 //! What counts as on program or preview is worked out in one place
 //! ([`compute`] and [`Switcher`]), which a consumer that keeps its own
@@ -24,7 +25,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::value::{Map, Value};
-use crate::{Core, CoreOptions, DeviceId, Event, OpenRequest};
+use crate::{Connection, Core, CoreOptions, DeviceId, Event, OpenRequest};
 
 mod on_air;
 
@@ -423,6 +424,14 @@ impl Shared {
             .as_ref()
             .ok()
             .and_then(|id| self.core.snapshot(*id))
+            // Nobody can vouch for what a switcher that is not connected has
+            // on air, so its lights go out rather than lie.
+            .filter(|d| {
+                matches!(
+                    d.connection,
+                    Connection::Connected | Connection::Unmonitored
+                )
+            })
             .map_or(Light::Off, |d| entry.source.light(&d.state))
     }
 

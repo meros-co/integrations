@@ -151,6 +151,8 @@ struct Sim {
     hyperdecks: [([u8; 4], u16, bool, u16); 4],
     /// Fade to black control switched off (FEna).
     ftb_disabled: bool,
+    /// Commands sent at the end of the initial state.
+    more: Vec<u8>,
     upload: Option<Upload>,
 }
 
@@ -247,6 +249,7 @@ impl Switcher {
                     b[112..121].copy_from_slice(b"ATEM Mini");
                     b
                 }),
+                self.sim.lock().unwrap().more.clone(),
             ]
             .concat(),
             cmd(b"InCm", &[1, 0, 0, 0]),
@@ -1313,6 +1316,101 @@ async fn a_tally_hub_keeps_each_key_s_light_apart() {
         seen.iter()
             .all(|(k, _)| k == "roam" || k == "wide" || k == "close"),
         "{seen:?}"
+    );
+    hub.close();
+}
+
+/// A tally hub counts keyers: on M/E 1 as the switcher's own tally has them,
+/// on M/E 2 from its keyers. When the switcher falls silent its lights go
+/// out, and once it is back they follow it again.
+#[cfg(feature = "tally")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tally_hub_counts_keyers_and_goes_dark_while_disconnected() {
+    use meros_integrations::tally::{Light, TallyHub, TallySource};
+    use meros_integrations::CoreOptions;
+
+    /// `TlSr` with these sources on program and nothing on preview.
+    fn on_program(sources: &[u16]) -> Vec<u8> {
+        let mut b = 5u16.to_be_bytes().to_vec();
+        for source in 1u16..=5 {
+            b.extend_from_slice(&source.to_be_bytes());
+            b.push(sources.contains(&source) as u8);
+        }
+        cmd(b"TlSr", &b)
+    }
+
+    // Input 3 is keyed over input 1 on M/E 1. M/E 2 has input 4 on program
+    // with input 5 keyed over it.
+    let mut keyer = vec![0u8; 20];
+    keyer[0] = 1;
+    keyer[7] = 5;
+    let sim = Arc::new(Mutex::new(Sim {
+        more: [
+            on_program(&[1, 3]),
+            cmd(b"PrgI", &[1, 0, 0, 4]),
+            cmd(b"KeBP", &keyer),
+            cmd(b"KeOn", &[1, 0, 1, 0]),
+        ]
+        .concat(),
+        ..Default::default()
+    }));
+    let port = simulated_atem(sim.clone()).await;
+    let source = |me: u32, input: i64| -> TallySource {
+        meros_integrations::value::from_value(
+            json!({"kind": "atem", "host": "127.0.0.1", "port": port, "me": me, "input": input}),
+        )
+        .unwrap()
+    };
+    let keys = ["program", "keyed", "second", "second keyed", "idle"];
+    let hub = TallyHub::with_options(
+        keys.iter()
+            .map(|k| k.to_string())
+            .zip([
+                source(1, 1),
+                source(1, 3),
+                source(2, 4),
+                source(2, 5),
+                source(1, 4),
+            ])
+            .collect(),
+        common::loopback(CoreOptions::new()),
+    )
+    .unwrap();
+    let until = |what: &str, on: [bool; 5]| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while keys.map(|k| hub.light(k) == Light::Program) != on {
+            assert!(Instant::now() < deadline, "{what}: {:?}", hub.status());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    until("the keyed inputs", [true, true, true, true, false]);
+
+    // Reconnecting, it finds input 1 alone on program.
+    {
+        let mut sim = sim.lock().unwrap();
+        sim.more = [on_program(&[1]), cmd(b"KeOn", &[1, 0, 0, 0])].concat();
+        sim.silent = true;
+    }
+    let changes = hub.subscribe();
+    let now: Vec<(String, Light)> = changes.try_iter().collect();
+    assert_eq!(now.len(), 5, "{now:?}");
+    // Every light goes out, "program" among them, before it is lit again.
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !seen.contains(&("program".to_string(), Light::Program)) {
+        assert!(Instant::now() < deadline, "{seen:?}: {:?}", hub.status());
+        seen.extend(changes.recv_timeout(Duration::from_millis(100)));
+    }
+    for key in &keys[..4] {
+        assert_eq!(
+            seen.iter().find(|(k, _)| k == key),
+            Some(&(key.to_string(), Light::Off)),
+            "{seen:?}"
+        );
+    }
+    until(
+        "the state it came back with",
+        [true, false, true, false, false],
     );
     hub.close();
 }
