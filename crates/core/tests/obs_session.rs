@@ -241,3 +241,135 @@ async fn obs_wrong_password_is_unauthorized_and_never_retried() {
     assert!(matches!(outcome, Err(CommandError::Auth { .. })));
     core.close(id).await;
 }
+
+/// A tally hub on a simulated OBS in studio mode: a key is lit by its scene,
+/// or by a scene that shows it, and follows a take and a source hidden.
+#[cfg(feature = "tally")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tally_hub_follows_obs_scenes_and_their_sources() {
+    use std::time::Instant;
+
+    use meros_integrations::tally::{Light, TallyHub, TallySource};
+    use meros_integrations::CoreOptions;
+
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (happen, mut happens) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_hdr_async(tcp, |_: &Request, mut r: Response| {
+            r.headers_mut().insert(
+                "Sec-WebSocket-Protocol",
+                "obswebsocket.json".parse().unwrap(),
+            );
+            Ok(r)
+        })
+        .await
+        .unwrap();
+        let hello = json!({"op": 0, "d": {"obsWebSocketVersion": "5.5.2", "rpcVersion": 1}});
+        ws.send(Message::text(hello.to_string())).await.unwrap();
+        loop {
+            let message = tokio::select! {
+                message = ws.next() => message,
+                Some(event) = happens.recv() => {
+                    let event = json!({"op": 5, "d": event}).to_string();
+                    ws.send(Message::text(event)).await.unwrap();
+                    continue;
+                }
+            };
+            let Some(Ok(message)) = message else { return };
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let msg: Value = serde_json::from_str(&text).unwrap();
+            let d = &msg["d"];
+            let reply = match msg["op"].as_u64() {
+                Some(1) => json!({"op": 2, "d": {"negotiatedRpcVersion": 1}}),
+                Some(6) => {
+                    let item = |source: &str| {
+                        json!({"sceneItems": [
+                            {"sceneItemId": 1, "sceneItemIndex": 0, "sourceName": source, "sceneItemEnabled": true},
+                        ]})
+                    };
+                    let data = match d["requestType"].as_str().unwrap() {
+                        "GetSceneList" => json!({
+                            "currentProgramSceneName": "Wide",
+                            "currentPreviewSceneName": "Close",
+                            "scenes": [
+                                {"sceneName": "Close", "sceneIndex": 0},
+                                {"sceneName": "Wide", "sceneIndex": 1},
+                            ],
+                        }),
+                        "GetStudioModeEnabled" => json!({"studioModeEnabled": true}),
+                        "GetSceneItemList" if d["requestData"]["sceneName"] == "Wide" => {
+                            item("Cam A")
+                        }
+                        "GetSceneItemList" => item("Cam B"),
+                        _ => Value::Null,
+                    };
+                    let status = if data.is_null() {
+                        json!({"result": false, "code": 204, "comment": "Not simulated."})
+                    } else {
+                        json!({"result": true, "code": 100})
+                    };
+                    json!({"op": 7, "d": {
+                        "requestType": d["requestType"],
+                        "requestId": d["requestId"],
+                        "requestStatus": status,
+                        "responseData": data,
+                    }})
+                }
+                _ => continue,
+            };
+            if ws.send(Message::text(reply.to_string())).await.is_err() {
+                return;
+            }
+        }
+    });
+
+    let keys = ["Wide", "Cam A", "Close", "Cam B"];
+    let hub = TallyHub::with_options(
+        keys.map(|name| {
+            let source: TallySource = meros_integrations::value::from_value(
+                json!({"kind": "obs", "host": "127.0.0.1", "port": port, "name": name}),
+            )
+            .unwrap();
+            (name.to_string(), source)
+        })
+        .to_vec(),
+        common::loopback(CoreOptions::new()),
+    )
+    .unwrap();
+    let until = |what: &str, lights: [Light; 4]| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while keys.map(|k| hub.light(k)) != lights {
+            assert!(Instant::now() < deadline, "{what}: {:?}", hub.status());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let (program, preview, off) = (Light::Program, Light::Preview, Light::Off);
+    until(
+        "both scenes and their sources",
+        [program, program, preview, preview],
+    );
+
+    for (event, name) in [
+        ("CurrentProgramSceneChanged", "Close"),
+        ("CurrentPreviewSceneChanged", "Wide"),
+    ] {
+        happen
+            .send(json!({"eventType": event, "eventIntent": 4, "eventData": {"sceneName": name}}))
+            .unwrap();
+    }
+    until("a take", [preview, preview, program, program]);
+    happen
+        .send(json!({
+            "eventType": "SceneItemEnableStateChanged", "eventIntent": 128,
+            "eventData": {"sceneName": "Close", "sceneItemId": 1, "sceneItemEnabled": false},
+        }))
+        .unwrap();
+    until("a source hidden", [preview, preview, program, off]);
+    hub.close();
+}
