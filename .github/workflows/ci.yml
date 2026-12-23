@@ -24,10 +24,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      # The G3/G4 test puts a simulated device on 127.0.0.2, which macOS does
-      # not route until the address is added to the loopback interface.
+      # Several tests put simulated devices on 127.0.0.2, .3 and .4, which macOS
+      # does not have until they are added to the loopback interface.
       - if: runner.os == 'macOS'
-        run: sudo ifconfig lo0 alias 127.0.0.2 up
+        run: |
+          for n in 2 3 4; do sudo ifconfig lo0 alias 127.0.0.$n up; done
 
       - run: pip install pyyaml jsonschema
       - run: python tools/validate.py
