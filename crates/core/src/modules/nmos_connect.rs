@@ -14,7 +14,8 @@
 //!    IS-04").
 //! 3. For `connect_receiver`, the Sender's transport file: the Sender's
 //!    `manifest_href` (IS-04 sender.json), read as it is; a Sender without one
-//!    (a transport needing no file) is connected by its id alone.
+//!    (a transport needing no file) is connected by its id, with the file of
+//!    the Sender before cleared.
 //! 4. `PATCH <href>single/receivers/<id>/staged` (or `senders`) with the
 //!    staged parameters and an immediate activation (IS-05
 //!    ConnectionAPI.raml, receiver-stage-schema.json), or `GET
@@ -213,10 +214,12 @@ impl Connector {
         let sender = text(params, "sender_id");
         let staged = params.get("staged").cloned();
         let immediate = json!({"mode": "activate_immediate"});
+        // Clears the file of the sender before; both are null or neither is.
+        let no_file = json!({"data": null, "type": null});
         let (side, id, action, with_sender) = match name {
             "connect_receiver" => {
-                let mut body =
-                    json!({"sender_id": sender, "master_enable": true, "activation": immediate});
+                let mut body = json!({"sender_id": sender, "master_enable": true,
+                    "activation": immediate, "transport_file": no_file});
                 if sender.is_none() {
                     body["sender_id"] = Value::Null;
                 }
@@ -230,9 +233,8 @@ impl Connector {
             "disconnect_receiver" => (
                 Side::Receiver,
                 receiver,
-                Action::Stage(
-                    json!({"sender_id": null, "master_enable": false, "activation": immediate}),
-                ),
+                Action::Stage(json!({"sender_id": null, "master_enable": false,
+                        "activation": immediate, "transport_file": no_file})),
                 None,
             ),
             "stage_receiver" => (
@@ -572,7 +574,8 @@ mod tests {
         let a = answer(&mut c, &a, ok(r#"{"manifest_href":null}"#));
         let (_, patch) = requests(&a).pop().unwrap();
         let body: Value = serde_json::from_slice(patch.body.as_ref().unwrap()).unwrap();
-        assert!(body.get("transport_file").is_none());
+        // Cleared, or the receiver keeps the previous sender's file.
+        assert_eq!(body["transport_file"], json!({"data": null, "type": null}));
         assert_eq!(body["sender_id"], TX);
     }
 
@@ -593,7 +596,8 @@ mod tests {
         let body: Value = serde_json::from_slice(patch.body.as_ref().unwrap()).unwrap();
         assert_eq!(
             body,
-            json!({"sender_id": null, "master_enable": false, "activation": {"mode": "activate_immediate"}})
+            json!({"sender_id": null, "master_enable": false, "activation": {"mode": "activate_immediate"},
+                   "transport_file": {"data": null, "type": null}})
         );
 
         let mut cx = Cx::new(0);
