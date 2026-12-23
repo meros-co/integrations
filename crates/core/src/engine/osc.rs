@@ -62,6 +62,10 @@ pub(crate) fn encode(address: &str, args: &[Arg]) -> Vec<u8> {
     out
 }
 
+/// Bundles inside bundles are opened this deep; what is nested deeper is
+/// dropped, so a packet cannot exhaust the stack.
+const MAX_DEPTH: u32 = 8;
+
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -69,7 +73,7 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     fn string(&mut self) -> Option<String> {
-        let rest = &self.data[self.pos..];
+        let rest = self.data.get(self.pos..)?;
         let end = rest.iter().position(|b| *b == 0)?;
         let s = String::from_utf8_lossy(&rest[..end]).into_owned();
         self.pos += (end + 4) & !3;
@@ -77,7 +81,7 @@ impl Reader<'_> {
     }
 
     fn take(&mut self, n: usize) -> Option<&[u8]> {
-        let slice = self.data.get(self.pos..self.pos + n)?;
+        let slice = self.data.get(self.pos..self.pos.checked_add(n)?)?;
         self.pos += n;
         Some(slice)
     }
@@ -90,12 +94,15 @@ impl Reader<'_> {
 /// Every message in a packet: a plain message, or the contents of a bundle.
 pub(crate) fn decode(packet: &[u8]) -> Vec<Message> {
     let mut out = Vec::new();
-    decode_into(packet, &mut out);
+    decode_into(packet, &mut out, 0);
     out
 }
 
-fn decode_into(packet: &[u8], out: &mut Vec<Message>) {
+fn decode_into(packet: &[u8], out: &mut Vec<Message>, depth: u32) {
     if packet.starts_with(b"#bundle\0") {
+        if depth > MAX_DEPTH {
+            return;
+        }
         let mut r = Reader {
             data: packet,
             pos: 16,
@@ -105,7 +112,7 @@ fn decode_into(packet: &[u8], out: &mut Vec<Message>) {
             let Some(element) = r.take(size.max(0) as usize) else {
                 return;
             };
-            decode_into(element, out);
+            decode_into(element, out, depth + 1);
         }
         return;
     }
@@ -191,6 +198,46 @@ mod tests {
         let m = &decode(&bytes)[0];
         assert_eq!(m.types, "TiF");
         assert_eq!(m.args, vec![json!(true), json!(1), json!(false)]);
+    }
+
+    #[test]
+    fn a_packet_cut_inside_its_padding_does_not_panic() {
+        // The type tags end at byte 7 and their padding would end at 8.
+        let m = decode(b"/a\0\0,s\0");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].address, "/a");
+        assert!(m[0].args.is_empty());
+        // Every prefix of a whole packet, and a blob claiming too much.
+        let whole = encode(
+            "/ch/01/name",
+            &[
+                Arg::Str("Vox".into()),
+                Arg::Blob(vec![1, 2, 3]),
+                Arg::Int(1),
+            ],
+        );
+        for n in 0..whole.len() {
+            decode(&whole[..n]);
+        }
+        decode(b"/a\0\0,bs\0\x7f\xff\xff\xff");
+    }
+
+    #[test]
+    fn bundles_nested_deeper_than_eight_are_dropped() {
+        let nest = |depth: usize| {
+            let mut packet = encode("/x", &[]);
+            for _ in 0..depth {
+                let mut b = b"#bundle\0\0\0\0\0\0\0\0\x01".to_vec();
+                b.extend((packet.len() as i32).to_be_bytes());
+                b.extend(packet);
+                packet = b;
+            }
+            packet
+        };
+        assert_eq!(decode(&nest(1)).len(), 1);
+        assert_eq!(decode(&nest(9)).len(), 1);
+        assert!(decode(&nest(10)).is_empty());
+        assert!(decode(&nest(3_000)).is_empty());
     }
 
     #[test]
