@@ -735,7 +735,7 @@ async fn sony_camera_over_ptp_ip_end_to_end() {
         camera.lock().unwrap().writes.last(),
         Some(&(0x5005, vec![0x11, 0x80]))
     );
-    wait_for(&core, |_| {
+    common::wait_until(&core, Duration::from_secs(30), || {
         core.snapshot(id).unwrap().state["white_balance"]["mode"] == "shade"
     })
     .await;
@@ -879,7 +879,7 @@ async fn sony_camera_over_ptp_ip_end_to_end() {
         Some("s3cret"),
         "the password reached the camera"
     );
-    wait_for(&core, |_| {
+    common::wait_until(&core, Duration::from_secs(30), || {
         core.snapshot(id).unwrap().state["ftp"]["servers"]["2"]["host"] == "10.0.0.20"
     })
     .await;
@@ -933,7 +933,7 @@ async fn camera_control_ptp2_body() {
         camera.lock().unwrap().writes.last(),
         Some(&(0x5007, vec![2]))
     );
-    wait_for(&core, |_| {
+    common::wait_until(&core, Duration::from_secs(30), || {
         core.snapshot(id).unwrap().state["exposure"]["iris"] == 5.6
     })
     .await;
@@ -965,7 +965,7 @@ async fn ftp_jobs_on_a_video_body() {
     )
     .await;
     // The job list is read as soon as its sync id is known.
-    wait_for(&core, |_| {
+    common::wait_until(&core, Duration::from_secs(30), || {
         core.snapshot(id).unwrap().state["ftp"]["jobs"]["1"]["name"] == "C0001.MXF"
     })
     .await;
@@ -979,7 +979,7 @@ async fn ftp_jobs_on_a_video_body() {
         Ok(Outcome::Ack)
     );
     // The camera's job event brings the new job in.
-    wait_for(&core, |_| {
+    common::wait_until(&core, Duration::from_secs(30), || {
         core.snapshot(id).unwrap().state["ftp"]["jobs"]["2"]["name"] == "/Clip/C0002.MXF"
     })
     .await;
@@ -1359,7 +1359,7 @@ async fn pan_tilt_limits_presets_and_the_af_c_position() {
         camera.lock().unwrap().writes.last(),
         Some(&(0xE079, 0x027F_01DFu32.to_le_bytes().to_vec()))
     );
-    wait_for(&core, |_| {
+    common::wait_until(&core, Duration::from_secs(30), || {
         let state = core.snapshot(id).unwrap().state;
         state["focus"]["af_c_area_position"] == json!({"x": 639, "y": 479})
             && state["pan_tilt"]["pan_limit"]["min"] == -90.5

@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::Duration;
 
 use meros_integrations::{Core, CoreOptions};
 
@@ -27,4 +28,17 @@ pub fn loopback(options: CoreOptions) -> CoreOptions {
         Some(a) if a.is_loopback() => options,
         Some(a) => panic!("tests bind loopback only, not {a}"),
     }
+}
+
+/// Wait until `done`, a question about the core's state rather than one
+/// event, taking events meanwhile. It is asked before waiting for an event:
+/// the one that made it true may have come in a batch already taken.
+pub async fn wait_until(core: &Core, within: Duration, mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(within, async {
+        while !done() {
+            let _ = tokio::time::timeout(Duration::from_millis(50), core.next_events(64)).await;
+        }
+    })
+    .await
+    .expect("state in time")
 }

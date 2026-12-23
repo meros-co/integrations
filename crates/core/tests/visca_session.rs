@@ -139,7 +139,7 @@ async fn visca_over_ip_end_to_end() {
             && patch["pan_tilt"]["pan"] == -0x2200)
     })
     .await;
-    wait_for(&core, |_| {
+    common::wait_until(&core, Duration::from_secs(10), || {
         let s = core.snapshot(id).unwrap().state;
         s["zoom"]["position"] == 0x4000 && s["device"]["model_id"] == 0x0617
     })
