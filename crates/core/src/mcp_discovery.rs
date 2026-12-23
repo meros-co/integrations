@@ -16,7 +16,7 @@
 //!   datagrams a second in all: every one sent to an empty address costs an
 //!   ARP broadcast to every port, and broadcasts by the hundred have made
 //!   lighting nodes and other gear on the network fail. The largest sweep
-//!   takes under a minute at that rate.
+//!   takes about a minute at that rate.
 //! - A request (a bare `Name` or `Push ...`, from us or another scanner) is
 //!   not a device. A reply carrying a cycle telegram is.
 //! - Identification never guesses: a G3 and a G4 cannot be told apart over
