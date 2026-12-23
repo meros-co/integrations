@@ -12,8 +12,11 @@
 //!   seen at, at most eight. Walking a whole /16 once took a venue's network
 //!   down: every empty address costs a broadcast ARP.
 //! - The probe is a five-second subscription (`Push 5 500 3`) and `Name`, the
-//!   least the protocol offers that makes a G3/G4 answer, paced at 32
-//!   addresses per 50 ms.
+//!   least the protocol offers that makes a G3/G4 answer, paced at 100
+//!   datagrams a second in all: every one sent to an empty address costs an
+//!   ARP broadcast to every port, and broadcasts by the hundred have made
+//!   lighting nodes and other gear on the network fail. The largest sweep
+//!   takes under a minute at that rate.
 //! - A request (a bare `Name` or `Push ...`, from us or another scanner) is
 //!   not a device. A reply carrying a cycle telegram is.
 //! - Identification never guesses: a G3 and a G4 cannot be told apart over
@@ -40,8 +43,9 @@ pub(crate) const PROTOCOL: &str = "mcp";
 pub(crate) const MCP_SPEC: &str = "sennheiser-ew-g3-g4";
 const MCP_PROBE: &str = "Push 5 500 3\r";
 const MCP_NAME: &str = "Name\r";
-const SWEEP_BATCH: usize = 32;
-const SWEEP_PAUSE: Duration = Duration::from_millis(50);
+/// Addresses asked, with two datagrams each, before each pause.
+const SWEEP_BATCH: usize = 1;
+const SWEEP_PAUSE: Duration = Duration::from_millis(20);
 const SWEEP_MAX_SUBNETS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -133,6 +137,26 @@ fn sweep_targets(
     (broadcasts, subnets, skipped)
 }
 
+/// Send both probes to each address, no faster than the pace.
+async fn sweep<'a, F>(
+    addresses: impl Iterator<Item = &'a Ipv4Addr>,
+    mut send: impl FnMut(SocketAddr, &'static str) -> F,
+) where
+    F: std::future::Future<Output = ()>,
+{
+    let mut in_batch = 0;
+    for address in addresses {
+        for probe in [MCP_PROBE, MCP_NAME] {
+            send(SocketAddr::new(IpAddr::V4(*address), MCP_PORT), probe).await;
+        }
+        in_batch += 1;
+        if in_batch == SWEEP_BATCH {
+            in_batch = 0;
+            tokio::time::sleep(SWEEP_PAUSE).await;
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     listener: Option<JoinHandle<()>>,
@@ -198,30 +222,17 @@ impl McpDiscovery {
                     ),
                 );
             }
-            for b in &broadcasts {
-                for probe in [MCP_PROBE, MCP_NAME] {
-                    let to = SocketAddr::new(IpAddr::V4(*b), MCP_PORT);
+            let addresses = broadcasts.iter().chain(subnets.iter().flatten());
+            sweep(addresses, |to, probe| {
+                let services = &services;
+                async move {
                     let _ = services
                         .shared_udp
                         .send(MCP_PORT, to, probe.as_bytes())
                         .await;
                 }
-            }
-            let mut in_batch = 0;
-            for address in subnets.iter().flatten() {
-                for probe in [MCP_PROBE, MCP_NAME] {
-                    let to = SocketAddr::new(IpAddr::V4(*address), MCP_PORT);
-                    let _ = services
-                        .shared_udp
-                        .send(MCP_PORT, to, probe.as_bytes())
-                        .await;
-                }
-                in_batch += 1;
-                if in_batch == SWEEP_BATCH {
-                    in_batch = 0;
-                    tokio::time::sleep(SWEEP_PAUSE).await;
-                }
-            }
+            })
+            .await;
         }));
     }
 
@@ -338,6 +349,25 @@ mod tests {
         let (_, subnets, skipped) = sweep_targets(&ifaces, &many);
         assert_eq!(subnets.len(), SWEEP_MAX_SUBNETS);
         assert_eq!(skipped, 13);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sweep_sends_at_most_a_hundred_datagrams_in_any_second() {
+        let addresses: Vec<Ipv4Addr> = (1..=254).map(|h| Ipv4Addr::new(10, 2, 0, h)).collect();
+        let sent = std::cell::RefCell::new(Vec::new());
+        sweep(addresses.iter(), |to, probe| {
+            sent.borrow_mut()
+                .push((tokio::time::Instant::now(), to, probe));
+            async {}
+        })
+        .await;
+        let sent = sent.into_inner();
+        assert_eq!(sent.len(), 508);
+        for (at, _, _) in &sent {
+            let end = *at + Duration::from_secs(1);
+            let n = sent.iter().filter(|(t, _, _)| t >= at && *t < end).count();
+            assert!(n <= 100, "{n} datagrams in one second");
+        }
     }
 
     #[test]
