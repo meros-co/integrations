@@ -48,8 +48,14 @@ pub(crate) const STREAM: Key = "subscriptions";
 
 pub(crate) const REQUEST_TIMEOUT: Millis = 2_000;
 const SUBSCRIBE_TIMEOUT: Millis = 5_000;
-/// Retry after an unreachable device or a dropped stream.
+/// The first retry after an unreachable device or a dropped stream; each one
+/// after it waits twice as long, up to `RETRY_MAX`. A fixed interval would be
+/// a permanent load on whatever has the address of a device that is away.
 pub(crate) const RETRY_AFTER: Millis = 1_000;
+const RETRY_MAX: Millis = 60_000;
+/// A connection that lasted this long worked: the next retry is quick again.
+/// One that drops sooner (a device with no free sessions, say) is not.
+const STABLE_AFTER: Millis = 30_000;
 /// Liveness: a stream quiet this long is checked with a request.
 pub(crate) const QUIET_AFTER: Millis = 3_000;
 const LIVENESS_CHECK_EVERY: Millis = 1_000;
@@ -166,6 +172,9 @@ pub(crate) struct Sscv2<D: SscDevice> {
     pub(crate) monitor: bool,
     phase: Phase,
     connected: bool,
+    connected_at: Millis,
+    /// The wait before the next retry.
+    retry_after: Millis,
     session: Option<String>,
     next_request: RequestId,
     /// Requests in flight: why each was made and when it went.
@@ -212,6 +221,8 @@ impl<D: SscDevice> Sscv2<D> {
             monitor: true,
             phase: Phase::Idle,
             connected: false,
+            connected_at: 0,
+            retry_after: RETRY_AFTER,
             session: None,
             next_request: 1,
             requests: HashMap::new(),
@@ -277,11 +288,16 @@ impl<D: SscDevice> Sscv2<D> {
         self.liveness_in_flight = false;
     }
 
-    /// The device is unreachable or the stream dropped: try again shortly.
+    /// The device is unreachable or the stream dropped: try again, later each
+    /// time until a connection lasts.
     pub(crate) fn lost(&mut self, cx: &mut Cx, reason: String) {
+        if self.connected && cx.now().saturating_sub(self.connected_at) >= STABLE_AFTER {
+            self.retry_after = RETRY_AFTER;
+        }
         self.stop_everything(cx);
         cx.connection(Connection::Disconnected { reason });
-        cx.set_timer(RETRY, RETRY_AFTER);
+        cx.set_timer(RETRY, self.retry_after);
+        self.retry_after = (self.retry_after * 2).min(RETRY_MAX);
     }
 
     /// The device refused the credential: stop, and never present it again.
@@ -465,6 +481,7 @@ impl<D: SscDevice> Module for Sscv2<D> {
                         self.phase = Phase::Ready;
                         self.heard(cx);
                         self.connected = true;
+                        self.connected_at = cx.now();
                         cx.connection(Connection::Connected);
                         cx.set_timer(LIVENESS, LIVENESS_CHECK_EVERY);
                     }
@@ -560,6 +577,7 @@ impl<D: SscDevice> Module for Sscv2<D> {
                 self.heard(cx);
                 if !self.connected {
                     self.connected = true;
+                    self.connected_at = cx.now();
                     cx.connection(Connection::Connected);
                 }
                 cx.set_timer(LIVENESS, LIVENESS_CHECK_EVERY);
@@ -640,5 +658,110 @@ impl<D: SscDevice> Module for Sscv2<D> {
         if self.monitor {
             cx.sse_close(STREAM);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::module::Action;
+    use std::net::Ipv4Addr;
+
+    struct Plain;
+
+    impl SscDevice for Plain {
+        fn resources(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn apply_resource(&self, _: &str, _: &Value, _: &mut Map<String, Value>) {}
+        fn command(&self, name: &str, _: &Params) -> Result<Call, CommandError> {
+            Err(CommandError::UnknownCommand {
+                command: name.into(),
+            })
+        }
+    }
+
+    fn client(monitor: bool) -> Sscv2<Plain> {
+        let host = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+        let mut c = Sscv2::new(host, 443, "secret", Plain);
+        c.monitor = monitor;
+        c
+    }
+
+    fn retry(actions: &[Action]) -> Option<Millis> {
+        actions.iter().find_map(|a| match a {
+            Action::SetTimer { key: RETRY, after } => Some(*after),
+            _ => None,
+        })
+    }
+
+    /// Probe at `now` and answer it; the actions that followed the answer.
+    fn probed(c: &mut Sscv2<Plain>, now: Millis, answers: bool) -> Vec<Action> {
+        let mut cx = Cx::new(now);
+        c.timer(&mut cx, RETRY);
+        let probe = c.next_request - 1;
+        let result = if answers {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+            })
+        } else {
+            Err("timed out".into())
+        };
+        let mut cx = Cx::new(now);
+        c.http_response(&mut cx, probe, result);
+        cx.take()
+    }
+
+    #[test]
+    fn retries_to_an_absent_device_grow_to_a_minute() {
+        for monitor in [true, false] {
+            let mut c = client(monitor);
+            let waits: Vec<_> = (0..8)
+                .map(|_| retry(&probed(&mut c, 0, false)).unwrap())
+                .collect();
+            assert_eq!(
+                waits,
+                [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_connection_that_lasted_makes_the_next_retry_quick() {
+        let closed = || SseInput::Closed {
+            status: None,
+            reason: "ended".into(),
+        };
+        let mut c = client(true);
+        for wait in [1_000, 2_000, 4_000] {
+            assert_eq!(retry(&probed(&mut c, 0, false)), Some(wait));
+        }
+        // It answers and opens the stream, then drops it at once.
+        assert_eq!(retry(&probed(&mut c, 10_000, true)), None);
+        let mut cx = Cx::new(10_000);
+        c.sse(&mut cx, STREAM, SseInput::Opened);
+        c.sse(&mut cx, STREAM, closed());
+        assert_eq!(retry(&cx.take()), Some(8_000));
+        // This time it stays up for a while.
+        probed(&mut c, 20_000, true);
+        let mut cx = Cx::new(20_000);
+        c.sse(&mut cx, STREAM, SseInput::Opened);
+        let mut cx = Cx::new(20_000 + STABLE_AFTER);
+        c.sse(&mut cx, STREAM, closed());
+        assert_eq!(retry(&cx.take()), Some(1_000));
+    }
+
+    #[test]
+    fn a_commands_only_connection_that_lasted_resets_the_wait() {
+        let mut c = client(false);
+        for _ in 0..5 {
+            probed(&mut c, 0, false);
+        }
+        probed(&mut c, 40_000, true);
+        let mut cx = Cx::new(40_000 + STABLE_AFTER);
+        c.lost(&mut cx, "gone".into());
+        assert_eq!(retry(&cx.take()), Some(1_000));
     }
 }
