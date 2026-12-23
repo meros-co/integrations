@@ -8,10 +8,11 @@
 //! Sennheiser EW G3/G4 receivers (MCP) are found by `crate::mcp_discovery`,
 //! Sony cameras (SSDP) by `crate::ssdp`, and PJLink Class 2 projectors
 //! (SRCH/ACKN and LKUP on UDP 4352) by `crate::pjlink_discovery`, and
-//! Blackmagic Design devices, Ecamm Live, Meros Cameras, RTP-MIDI sessions and NMOS
-//! Nodes (mDNS / DNS-SD) by `crate::mdns`, NMOS registries advertised in
+//! Blackmagic Design devices, Ecamm Live, Meros Cameras, RTP-MIDI sessions, NMOS
+//! Nodes, OMT sources and Sennheiser Digital 6000 and L 6000 (mDNS / DNS-SD) by `crate::mdns`, NMOS registries advertised in
 //! unicast DNS (DNS-SD) by `crate::dns_sd`, and DMXControl 3's Umbra servers
-//! (their announcements on UDP 17474) by `crate::umbra_discovery`, whose
+//! (their announcements on UDP 17474) by `crate::umbra_discovery`, and Shure
+//! wireless receivers (SLP on UDP 8427) by `crate::shure_discovery`, whose
 //! rules are there. Each is compiled only with the integrations whose
 //! devices it finds. Protocols are independent: each listens, scans and
 //! stops on its own.
@@ -33,6 +34,7 @@ pub const PROTOCOLS: &[(&str, &[&str])] = &[
     ("ssdp", &["sony-camera"]),
     ("pjlink", &["pjlink"]),
     ("umbra", &["dmxcontrol3"]),
+    ("shure-slp", &["shure-wireless"]),
     (
         "mdns",
         &[
@@ -47,6 +49,9 @@ pub const PROTOCOLS: &[(&str, &[&str])] = &[
             "midi-show-control",
             "nmos-node",
             "nmos-registry",
+            "omt",
+            "sennheiser-digital-6000",
+            "sennheiser-l-6000",
         ],
     ),
     ("dns-sd", &["nmos-registry"]),
@@ -60,7 +65,8 @@ pub struct DiscoverRequest {
     /// Which discovery protocols: `mcp` (Sennheiser G3/G4), `ssdp` (Sony
     /// cameras), `pjlink` (PJLink Class 2 projectors), `mdns` (Blackmagic
     /// ATEM, Videohub, HyperDeck, SmartView and MultiView, Ecamm Live, Meros Cameras,
-    /// RTP-MIDI sessions, NMOS Nodes and registries), `dns-sd` (NMOS
+    /// RTP-MIDI sessions, NMOS Nodes and registries, OMT sources, Sennheiser
+    /// Digital 6000 and L 6000), `shure-slp` (Shure wireless), `dns-sd` (NMOS
     /// registries advertised in unicast DNS) and `umbra` (DMXControl 3).
     /// Empty means every protocol that finds a device in this core's
     /// catalog; naming one that finds none of them is an error.
@@ -116,6 +122,8 @@ pub(crate) struct Discovery {
     pjlink: crate::pjlink_discovery::PjLinkDiscovery,
     #[cfg(feature = "dmxcontrol3")]
     umbra: crate::umbra_discovery::UmbraDiscovery,
+    #[cfg(feature = "shure-wireless")]
+    shure: crate::shure_discovery::ShureDiscovery,
     #[cfg(any(
         feature = "blackmagic-atem",
         feature = "blackmagic-hyperdeck",
@@ -127,7 +135,10 @@ pub(crate) struct Discovery {
         feature = "meros-camera",
         feature = "midi-show-control",
         feature = "nmos-node",
-        feature = "nmos-registry"
+        feature = "nmos-registry",
+        feature = "omt",
+        feature = "sennheiser-digital-6000",
+        feature = "sennheiser-l-6000"
     ))]
     mdns: crate::mdns::Mdns,
     #[cfg(feature = "nmos-registry")]
@@ -156,6 +167,8 @@ impl Discovery {
             pjlink: Default::default(),
             #[cfg(feature = "dmxcontrol3")]
             umbra: Default::default(),
+            #[cfg(feature = "shure-wireless")]
+            shure: Default::default(),
             #[cfg(any(
                 feature = "blackmagic-atem",
                 feature = "blackmagic-hyperdeck",
@@ -167,7 +180,10 @@ impl Discovery {
                 feature = "meros-camera",
                 feature = "midi-show-control",
                 feature = "nmos-node",
-                feature = "nmos-registry"
+                feature = "nmos-registry",
+                feature = "omt",
+                feature = "sennheiser-digital-6000",
+                feature = "sennheiser-l-6000"
             ))]
             mdns: crate::mdns::Mdns::new(catalog),
             #[cfg(feature = "nmos-registry")]
@@ -211,15 +227,16 @@ impl Discovery {
         let wants = |p: &str| wanted.contains(&p);
         // A protocol whose integration is not built in is never available, so
         // its branches below are compiled only with that integration.
-        let (mcp, ssdp, pjlink, mdns, dns_sd, umbra) = (
+        let (mcp, ssdp, pjlink, mdns, dns_sd, umbra, shure) = (
             wants("mcp"),
             wants("ssdp"),
             wants("pjlink"),
             wants("mdns"),
             wants("dns-sd"),
             wants("umbra"),
+            wants("shure-slp"),
         );
-        let _ = (mcp, ssdp, pjlink, mdns, dns_sd, umbra);
+        let _ = (mcp, ssdp, pjlink, mdns, dns_sd, umbra, shure);
         match request.action {
             DiscoverAction::Stop => {
                 #[cfg(feature = "sennheiser-ew-g3-g4")]
@@ -238,6 +255,10 @@ impl Discovery {
                 if umbra {
                     self.umbra.stop();
                 }
+                #[cfg(feature = "shure-wireless")]
+                if shure {
+                    self.shure.stop();
+                }
                 #[cfg(any(
                     feature = "blackmagic-atem",
                     feature = "blackmagic-hyperdeck",
@@ -249,7 +270,10 @@ impl Discovery {
                     feature = "meros-camera",
                     feature = "midi-show-control",
                     feature = "nmos-node",
-                    feature = "nmos-registry"
+                    feature = "nmos-registry",
+                    feature = "omt",
+                    feature = "sennheiser-digital-6000",
+                    feature = "sennheiser-l-6000"
                 ))]
                 if mdns {
                     self.mdns.stop();
@@ -277,6 +301,10 @@ impl Discovery {
                 if umbra {
                     self.umbra.listen(services)?;
                 }
+                #[cfg(feature = "shure-wireless")]
+                if shure {
+                    self.shure.listen(services)?;
+                }
                 #[cfg(any(
                     feature = "blackmagic-atem",
                     feature = "blackmagic-hyperdeck",
@@ -288,7 +316,10 @@ impl Discovery {
                     feature = "meros-camera",
                     feature = "midi-show-control",
                     feature = "nmos-node",
-                    feature = "nmos-registry"
+                    feature = "nmos-registry",
+                    feature = "omt",
+                    feature = "sennheiser-digital-6000",
+                    feature = "sennheiser-l-6000"
                 ))]
                 if mdns {
                     self.mdns.listen(services)?;
@@ -319,6 +350,10 @@ impl Discovery {
                 if umbra {
                     self.umbra.scan(services)?;
                 }
+                #[cfg(feature = "shure-wireless")]
+                if shure {
+                    self.shure.scan(services)?;
+                }
                 #[cfg(any(
                     feature = "blackmagic-atem",
                     feature = "blackmagic-hyperdeck",
@@ -330,7 +365,10 @@ impl Discovery {
                     feature = "meros-camera",
                     feature = "midi-show-control",
                     feature = "nmos-node",
-                    feature = "nmos-registry"
+                    feature = "nmos-registry",
+                    feature = "omt",
+                    feature = "sennheiser-digital-6000",
+                    feature = "sennheiser-l-6000"
                 ))]
                 if mdns {
                     self.mdns.listen(services)?;

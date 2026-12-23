@@ -31,8 +31,9 @@ export interface DiscoverRequest {
   /**
    * Discovery protocols: 'mcp' (Sennheiser G3/G4), 'ssdp' (Sony cameras),
    * 'pjlink' (PJLink projectors), 'mdns' (Blackmagic ATEM, Videohub,
-   * HyperDeck, SmartView and MultiView, Ecamm Live and Meros Cameras), 'umbra'
-   * (DMXControl 3's Umbra servers). Empty means
+   * HyperDeck, SmartView and MultiView, Ecamm Live, Meros Cameras,
+   * RTP-MIDI sessions, NMOS, OMT, Sennheiser Digital 6000 and L 6000), 'umbra'
+   * (DMXControl 3's Umbra servers), 'shure-slp' (Shure wireless receivers). Empty means
    * every protocol that finds a device in this core's catalog; naming one
    * that finds none is an error.
    */

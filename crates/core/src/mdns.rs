@@ -1,5 +1,5 @@
 //! Finding Blackmagic Design devices, Ecamm Live, Meros Cameras, RTP-MIDI
-//! sessions and NMOS Nodes over Multicast DNS and DNS-SD (Bonjour).
+//! sessions, NMOS Nodes, OMT sources and Sennheiser Digital 6000 over Multicast DNS and DNS-SD (Bonjour).
 //!
 //! Multicast DNS (RFC 6762) carries ordinary DNS messages to 224.0.0.251 on
 //! UDP 5353; DNS-SD (RFC 6763) names each advertised service instance
@@ -47,6 +47,18 @@
 //! session is any MIDI device, so it is reported once for each MIDI
 //! integration in the core (`generic-midi`, `midi-show-control`), at the SRV
 //! port, and a host advertising several sessions is reported once per port.
+//!
+//! The Open Media Transport protocol has each source advertised as `_omt._tcp`,
+//! the instance named `HOST (Source)`, and is reported at its SRV port, once
+//! per address and port.
+//!
+//! Sennheiser's SSC has a server over UDP advertised as `_ssc._udp`, which
+//! says an SSC server is there but not which product. Each address is asked
+//! once, with one datagram to the advertised port (45 when it gives none) and
+//! 1.5 s for the answer, for its `/device/identity` and name, and is reported,
+//! on port 45, only if its product is a Digital 6000 receiver or an L 6000.
+//! One that does not answer is asked again after 30 s, doubling to 30 minutes
+//! ([`crate::probe_gate`]).
 //!
 //! What is inferred, and listed in VERIFICATION.md: that TXT `class` names the
 //! product family exactly as Companion filters on it, and that TXT `name` is
@@ -104,7 +116,7 @@
 //! - A goodbye (a PTR with TTL 0, RFC 6762 §10.1) is reported as a
 //!   `Discovery` message; there is no removal event. TTLs are not otherwise
 //!   tracked.
-//! - No connection is made to a found device: Videohub, SmartView and
+//! - But for that SSC question nothing is sent to a found device: Videohub, SmartView and
 //!   MultiView accept few clients, and opening the device reads its identity.
 
 use std::collections::{BTreeSet, HashMap};
@@ -118,15 +130,18 @@ use crate::{
 };
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::net::UdpSocket;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::catalog::Catalog;
 use crate::events::{Event, EventQueue};
+use crate::probe_gate::ProbeGate;
 use crate::session::Services;
 
 pub(crate) const PROTOCOL: &str = "mdns";
 const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const PORT: u16 = 5353;
+/// SSC over UDP (Sennheiser, TI 1109).
+const SSC_PORT: u16 = 45;
 
 /// The integrations mDNS discovery can find, as listed in
 /// `crate::discovery::PROTOCOLS`.
@@ -142,6 +157,9 @@ pub(crate) const SPECS: &[&str] = &[
     "midi-show-control",
     "nmos-node",
     "nmos-registry",
+    "omt",
+    "sennheiser-digital-6000",
+    "sennheiser-l-6000",
 ];
 
 /// One way to recognize a device: instances of `service` (whose TXT `class`
@@ -171,6 +189,13 @@ const BLACKMAGIC: &str = "_blackmagic._tcp.local";
 const APPLE_MIDI: &str = "_apple-midi._udp.local";
 
 const APPLE_MIDI_SOURCE: &str = "Apple, MIDI Network Driver Protocol: the control port of an RTP-MIDI session is advertised as _apple-midi._udp; the session's data port is the next one";
+
+/// Sennheiser SSC servers over UDP. Every such product advertises it, so an
+/// instance is asked which it is before it is reported.
+const SSC_UDP: &str = "_ssc._udp.local";
+
+const SSC_SOURCE: &str =
+    "Sennheiser Sound Control Protocol: an SSC server over UDP is advertised as _ssc._udp";
 
 const RULES: &[Rule] = &[
     Rule {
@@ -289,6 +314,33 @@ const RULES: &[Rule] = &[
         key_txt: Some("id"),
         srv_port: true,
         name_txt: Some("name"),
+    },
+    Rule {
+        service: "_omt._tcp.local",
+        class: None,
+        spec: "omt",
+        source: "OMT Protocol 1.0: a source is advertised as _omt._tcp, the instance named HOST (Source), its port in SRV",
+        key_txt: None,
+        srv_port: true,
+        name_txt: None,
+    },
+    Rule {
+        service: SSC_UDP,
+        class: None,
+        spec: "sennheiser-digital-6000",
+        source: SSC_SOURCE,
+        key_txt: None,
+        srv_port: false,
+        name_txt: None,
+    },
+    Rule {
+        service: SSC_UDP,
+        class: None,
+        spec: "sennheiser-l-6000",
+        source: SSC_SOURCE,
+        key_txt: None,
+        srv_port: false,
+        name_txt: None,
     },
 ];
 
@@ -734,6 +786,71 @@ struct Cache {
     hosts: HashMap<String, Host>,
     reported: HashMap<ReportKey, Reported>,
     full_reported: bool,
+    /// SSC servers to ask what they are, and which were.
+    gate: ProbeGate,
+    questions: Vec<SscServer>,
+}
+
+/// An SSC server heard over `_ssc._udp`.
+#[derive(Debug, Clone, PartialEq)]
+struct SscServer {
+    at: SocketAddr,
+    instance: String,
+}
+
+/// What an SSC server says it is.
+#[derive(Debug, Clone, PartialEq)]
+struct SscIdentity {
+    product: String,
+    version: Option<String>,
+    name: Option<String>,
+}
+
+const SSC_QUESTION: &[u8] =
+    br#"{"device":{"identity":{"product":null,"vendor":null,"version":null},"name":null}}"#;
+const SSC_TIMEOUT: Duration = Duration::from_millis(1500);
+
+fn ssc_identity(data: &[u8]) -> Option<SscIdentity> {
+    let v: Value = serde_json::from_slice(data).ok()?;
+    let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(String::from);
+    let device = &v["device"];
+    Some(SscIdentity {
+        product: text(&device["identity"]["product"])?,
+        version: text(&device["identity"]["version"]),
+        name: text(&device["name"]),
+    })
+}
+
+/// The integration for an SSC product that speaks it over UDP; `None` for any
+/// other (an EW-DX advertises its UDP side too).
+fn ssc_spec(product: &str) -> Option<&'static str> {
+    let is = |pattern: &str| regex::Regex::new(pattern).is_ok_and(|r| r.is_match(product));
+    if is(r"(?i)\bL\s?6000\b") {
+        Some("sennheiser-l-6000")
+    } else if is(r"(?i)\bEM\s?6000\b|digital\s?6000") {
+        Some("sennheiser-digital-6000")
+    } else {
+        None
+    }
+}
+
+/// Ask an SSC server what it is: one datagram out, one back.
+async fn ask_ssc(bind: IpAddr, at: SocketAddr) -> Option<SscIdentity> {
+    let socket = UdpSocket::bind(SocketAddr::new(bind, 0)).await.ok()?;
+    socket.send_to(SSC_QUESTION, at).await.ok()?;
+    let mut buf = vec![0u8; MAX_MESSAGE];
+    tokio::time::timeout(SSC_TIMEOUT, async {
+        loop {
+            // An ICMP port unreachable is no answer, on any system.
+            let (n, from) = socket.recv_from(&mut buf).await.ok()?;
+            let answer = ssc_identity(&buf[..n]);
+            if from.ip() == at.ip() && answer.is_some() {
+                return answer;
+            }
+        }
+    })
+    .await
+    .ok()?
 }
 
 fn message(text: String) -> Event {
@@ -751,6 +868,8 @@ impl Cache {
             hosts: HashMap::new(),
             reported: HashMap::new(),
             full_reported: false,
+            gate: ProbeGate::default(),
+            questions: Vec::new(),
         }
     }
 
@@ -917,10 +1036,67 @@ impl Cache {
         )))
     }
 
+    /// An SSC server's address, once known, is to be asked what it is.
+    fn ask(&mut self, key: &str) {
+        let Some(instance) = self.instances.get(key) else {
+            return;
+        };
+        let Some((port, target)) = &instance.srv else {
+            return;
+        };
+        let known = self.hosts.get(&target.key()).and_then(|h| h.v4.first());
+        let address = known.map_or(instance.source, |a| IpAddr::V4(*a));
+        let port = if *port == 0 { SSC_PORT } else { *port };
+        if self.gate.ask(address) {
+            self.questions.push(SscServer {
+                at: SocketAddr::new(address, port),
+                instance: instance.name.first(),
+            });
+        }
+    }
+
+    /// What an SSC server answered: the event for a product of an integration
+    /// in this core. One that did not answer is asked again later.
+    fn answered(&mut self, server: &SscServer, answer: Option<SscIdentity>) -> Option<Event> {
+        let Some(identity) = answer else {
+            self.gate.failed(server.at.ip());
+            return None;
+        };
+        let spec = ssc_spec(&identity.product)?;
+        let models = &self.table.specs.get(spec)?.models;
+        Some(Event::Discovered {
+            protocol: PROTOCOL.into(),
+            address: server.at.ip().to_string(),
+            // The document's port, whatever the advertisement's: it is where
+            // the integration speaks.
+            port: SSC_PORT,
+            device: spec.into(),
+            models: models.iter().map(|(id, _)| id.clone()).collect(),
+            name: Some(identity.name.clone().unwrap_or(server.instance.clone())),
+            evidence: json!({
+                "protocol": "advertised _ssc._udp over mDNS, then answered an SSC question",
+                "service": SSC_UDP,
+                "instance": server.instance,
+                "srv": {"port": server.at.port()},
+                "product": identity.product,
+                "version": identity.version,
+                "identification": format!("/device/identity/product ({SSC_SOURCE})"),
+            }),
+        })
+    }
+
     /// The events for an instance whose identification or address is now
     /// complete or has changed: one per integration it is a device of (an
     /// RTP-MIDI session serves every MIDI integration).
     fn evaluate(&mut self, key: &str, heard: Heard) -> Vec<Event> {
+        if self
+            .instances
+            .get(key)
+            .is_some_and(|i| i.service == SSC_UDP)
+        {
+            self.ask(key);
+            return Vec::new();
+        }
         let Some(instance) = self.instances.get_mut(key) else {
             return Vec::new();
         };
@@ -1145,16 +1321,39 @@ impl Cache {
 struct Shared {
     events: Arc<EventQueue>,
     cache: Mutex<Cache>,
+    bind: IpAddr,
+    /// SSC servers being asked; they are left alone when discovery stops.
+    asking: Mutex<JoinSet<()>>,
 }
 
 impl Shared {
-    fn handle(&self, from: IpAddr, data: &[u8], heard: Heard) {
+    fn handle(self: &Arc<Self>, from: IpAddr, data: &[u8], heard: Heard) {
         let Some(message) = parse(data) else {
             return;
         };
-        let events = self.cache.lock().unwrap().absorb(from, &message, heard);
+        let (events, questions) = {
+            let mut cache = self.cache.lock().unwrap();
+            let events = cache.absorb(from, &message, heard);
+            (events, std::mem::take(&mut cache.questions))
+        };
         for e in events {
             self.events.push(e);
+        }
+        let mut asking = self.asking.lock().unwrap();
+        while asking.try_join_next().is_some() {}
+        for server in questions {
+            // Weak: the question ends with the discovery session.
+            let (shared, bind) = (Arc::downgrade(self), self.bind);
+            asking.spawn(async move {
+                let answer = ask_ssc(bind, server.at).await;
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                let event = shared.cache.lock().unwrap().answered(&server, answer);
+                if let Some(e) = event {
+                    shared.events.push(e);
+                }
+            });
         }
     }
 
@@ -1199,7 +1398,7 @@ fn bind_search(bind: IpAddr) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(socket.into())
 }
 
-async fn receive(socket: &UdpSocket, shared: &Shared, window: Duration, buf: &mut [u8]) {
+async fn receive(socket: &UdpSocket, shared: &Arc<Shared>, window: Duration, buf: &mut [u8]) {
     let until = tokio::time::Instant::now() + window;
     loop {
         match tokio::time::timeout_at(until, socket.recv_from(buf)).await {
@@ -1282,6 +1481,8 @@ impl Mdns {
                 Arc::new(Shared {
                     events: services.events.clone(),
                     cache: Mutex::new(Cache::new(self.table.clone())),
+                    bind: services.bind_address,
+                    asking: Mutex::default(),
                 })
             })
             .clone()
@@ -1972,6 +2173,102 @@ mod tests {
         let events = cache.absorb(LOCAL, &other, Heard::Scan);
         assert_eq!(events.len(), 2);
         assert!(events.iter().all(|e| discovered(e).2 == 5006));
+    }
+
+    /// An SRV with its A record, for an instance of a service.
+    fn located(instance: &[&str], port: u16, ip: [u8; 4]) -> Vec<u8> {
+        let (service, instance) = (labels(&instance[1..]), labels(instance));
+        let host = labels(&["host-1", "local"]);
+        let mut p = header(1, 2);
+        p.extend_from_slice(&service);
+        rr(&mut p, TYPE_PTR, false, 4500, &instance);
+        p.extend_from_slice(&instance);
+        let mut srv = vec![0, 0, 0, 0];
+        srv.extend_from_slice(&port.to_be_bytes());
+        srv.extend_from_slice(&host);
+        rr(&mut p, TYPE_SRV, true, 120, &srv);
+        p.extend_from_slice(&host);
+        rr(&mut p, TYPE_A, true, 120, &ip);
+        p
+    }
+
+    #[test]
+    fn an_omt_source_is_reported_at_its_own_port() {
+        let mut cache = Cache::new(table());
+        for (name, port) in [("STUDIO (Camera 1)", 6400), ("STUDIO (Camera 2)", 6401)] {
+            let answer = located(&[name, "_omt", "_tcp", "local"], port, [10, 0, 0, 60]);
+            let events = cache.absorb(LOCAL, &parse(&answer).unwrap(), Heard::Scan);
+            assert_eq!(events.len(), 1);
+            let (_, address, at, device, models, _) = discovered(&events[0]);
+            assert_eq!((address, at, device), ("10.0.0.60", port, "omt"));
+            assert_eq!(models, ["sender"]);
+            assert!(matches!(&events[0], Event::Discovered { name: Some(n), .. } if n == name));
+        }
+    }
+
+    #[test]
+    fn an_ssc_server_is_asked_before_it_is_reported() {
+        let mut cache = Cache::new(table());
+        let ssc = |name| located(&[name, "_ssc", "_udp", "local"], 45, [10, 0, 0, 70]);
+        let heard = parse(&ssc("EM6000-1")).unwrap();
+        assert!(cache.absorb(LOCAL, &heard, Heard::Listener).is_empty());
+        assert_eq!(cache.questions.len(), 1);
+        let server = cache.questions.remove(0);
+        assert_eq!(server.at, "10.0.0.70:45".parse().unwrap());
+        // An announcement repeated meanwhile, or right after no answer, asks
+        // nothing more.
+        cache.absorb(LOCAL, &heard, Heard::Listener);
+        assert_eq!(cache.answered(&server, None), None);
+        cache.absorb(LOCAL, &heard, Heard::Listener);
+        assert!(cache.questions.is_empty());
+
+        let mut answer = |product: &str, name: Option<&str>| {
+            let identity = SscIdentity {
+                product: product.into(),
+                version: None,
+                name: name.map(String::from),
+            };
+            let event = cache.answered(&server, Some(identity))?;
+            let Event::Discovered { name, .. } = &event else {
+                panic!("{event:?}");
+            };
+            let (_, _, port, device, models, _) = discovered(&event);
+            assert_eq!(port, 45);
+            Some((device.to_string(), models.to_vec(), name.clone()?))
+        };
+        let (device, models, name) = answer("EM 6000", Some("Rack A")).unwrap();
+        assert_eq!(
+            (device.as_str(), name.as_str()),
+            ("sennheiser-digital-6000", "Rack A")
+        );
+        assert_eq!(models, ["em-6000", "em-6000-dante"]);
+        let (device, _, name) = answer("L6000", None).unwrap();
+        assert_eq!(
+            (device.as_str(), name.as_str()),
+            ("sennheiser-l-6000", "EM6000-1")
+        );
+        assert_eq!(answer("EWDXEM4", None), None, "found over TCP, not this");
+    }
+
+    #[tokio::test]
+    async fn the_ssc_question_is_one_datagram_each_way() {
+        let device = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = device.local_addr().unwrap();
+        let answering = async {
+            let mut buf = [0u8; 512];
+            let (n, from) = device.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..n], SSC_QUESTION);
+            let not_it = br#"{"osc":{"error":[404]}}"#;
+            device.send_to(not_it, from).await.unwrap();
+            let it = br#"{"device":{"identity":{"product":"EM6000","vendor":"Sennheiser","version":"4.0"},"name":"A"}}"#;
+            device.send_to(it, from).await.unwrap();
+        };
+        let (answer, ()) = tokio::join!(ask_ssc(LOCAL, at), answering);
+        let answer = answer.unwrap();
+        assert_eq!(
+            (answer.product.as_str(), answer.name.as_deref()),
+            ("EM6000", Some("A"))
+        );
     }
 
     /// Ecamm Live's answer: the Remote API as _ecammliveremote._tcp, the

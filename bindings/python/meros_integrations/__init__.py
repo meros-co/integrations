@@ -134,8 +134,10 @@ class Core:
         {"action": "listen" | "scan" | "stop", "protocols": [...], "hints": [...]}.
         Protocols: "mcp" (Sennheiser G3/G4), "ssdp" (Sony cameras), "pjlink"
         (PJLink projectors), "mdns" (Blackmagic ATEM, Videohub, HyperDeck,
-        SmartView and MultiView, Ecamm Live and Meros Cameras), "dns-sd" (NMOS
-        registries in unicast DNS), "umbra" (DMXControl 3's Umbra servers);
+        SmartView and MultiView, Ecamm Live, Meros Cameras,
+        RTP-MIDI sessions, NMOS, OMT, Sennheiser Digital 6000 and L 6000), "dns-sd" (NMOS
+        registries in unicast DNS), "umbra" (DMXControl 3's Umbra servers),
+        "shure-slp" (Shure wireless receivers);
         none means every protocol that finds a device in this core's
         catalog. Hints are addresses where devices were last seen;
         "dns_servers" and "dns_domains" replace the host's own DNS servers and

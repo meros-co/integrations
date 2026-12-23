@@ -74,7 +74,10 @@ mod mcp_discovery;
     feature = "meros-camera",
     feature = "midi-show-control",
     feature = "nmos-node",
-    feature = "nmos-registry"
+    feature = "nmos-registry",
+    feature = "omt",
+    feature = "sennheiser-digital-6000",
+    feature = "sennheiser-l-6000"
 ))]
 mod mdns;
 #[cfg(any(feature = "generic-midi", feature = "midi-show-control"))]
@@ -89,9 +92,29 @@ mod oauth_session_tests;
 mod oauth_validate_session_tests;
 #[cfg(feature = "pjlink")]
 mod pjlink_discovery;
+#[cfg(any(
+    feature = "blackmagic-atem",
+    feature = "blackmagic-hyperdeck",
+    feature = "blackmagic-multiview",
+    feature = "blackmagic-smartview",
+    feature = "blackmagic-videohub",
+    feature = "ecamm-live",
+    feature = "generic-midi",
+    feature = "meros-camera",
+    feature = "midi-show-control",
+    feature = "nmos-node",
+    feature = "nmos-registry",
+    feature = "omt",
+    feature = "sennheiser-digital-6000",
+    feature = "sennheiser-l-6000",
+    feature = "shure-wireless"
+))]
+mod probe_gate;
 #[cfg(feature = "dmxcontrol3")]
 mod protobuf;
 mod session;
+#[cfg(feature = "shure-wireless")]
+mod shure_discovery;
 #[cfg(feature = "sony-camera")]
 mod ssdp;
 pub mod sse;
