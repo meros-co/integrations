@@ -105,6 +105,11 @@ type Found = (String, u16, String, Vec<String>, Option<String>, Value);
 fn responder_socket() -> UdpSocket {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
     socket.set_reuse_address(true).unwrap();
+    #[cfg(all(
+        unix,
+        not(any(target_os = "solaris", target_os = "illumos", target_os = "cygwin"))
+    ))]
+    socket.set_reuse_port(true).unwrap();
     socket.set_nonblocking(true).unwrap();
     socket
         .bind(&SocketAddr::new(IpAddr::V4(RESPONDER), 5353).into())
@@ -112,6 +117,10 @@ fn responder_socket() -> UdpSocket {
     UdpSocket::from_std(socket.into()).unwrap()
 }
 
+// macOS gives a port that another user's socket has on the wildcard address, as
+// mDNSResponder has 5353, to nobody but root on any one address, whatever the
+// reuse options. CI runs this test there as root.
+#[cfg_attr(target_os = "macos", ignore = "needs root: mDNSResponder has UDP 5353")]
 #[tokio::test(flavor = "multi_thread")]
 async fn blackmagic_devices_answer_a_query_and_are_identified() {
     let responder = responder_socket();
