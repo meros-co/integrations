@@ -1588,4 +1588,31 @@ mod tests {
         assert!(validate(&decl, &params(json!({"cue": "1A"}))).is_err());
         assert!(validate(&decl, &params(json!({"cue": "123456789"}))).is_err());
     }
+
+    /// On Windows an empty host resolves to the computer itself, which hides
+    /// a spec that says so and may not: hence from the specs, not by opening.
+    #[test]
+    fn what_a_spec_says_is_opened_with_no_host_may_be() {
+        let catalog = Catalog::source_tree();
+        let says_so = |s: &&DeviceSpec| {
+            s.quirks.iter().any(|q| {
+                let words: Vec<&str> = q.text.split_whitespace().collect();
+                words.join(" ").contains("Opened with no host")
+            })
+        };
+        let said: Vec<&DeviceSpec> = catalog.devices.values().filter(says_so).collect();
+        assert!(said.len() >= 8, "{} specs say so", said.len());
+        let refused: Vec<&str> = said
+            .into_iter()
+            .filter(|s| !s.core_listens_only())
+            .map(|s| s.id.as_str())
+            .collect();
+        // generic-snmp needs none only with trap_port set, which its ports
+        // cannot say; the core still refuses it an empty host then.
+        assert_eq!(refused, ["generic-snmp"]);
+        let hosted = json!({"link": "rtp_host"}).as_object().unwrap().clone();
+        for id in ["generic-midi", "midi-show-control"] {
+            assert!(catalog.device(id).unwrap().hosts_session(&hosted), "{id}");
+        }
+    }
 }
