@@ -570,6 +570,16 @@ impl DeviceSpec {
         settings.get("link").and_then(Value::as_str) == Some("rtp_host")
     }
 
+    /// Whether a device with these (validated) settings can be opened without
+    /// a host: the core only listens, hosts the session, or, for
+    /// `generic-snmp` with a `trap_port`, receives any sender's notifications.
+    pub fn may_omit_host(&self, settings: &Params) -> bool {
+        self.core_listens_only()
+            || self.hosts_session(settings)
+            || (self.id == "generic-snmp"
+                && settings.get("trap_port").is_some_and(|p| !p.is_null()))
+    }
+
     pub fn model(&self, id: &str) -> Option<&ModelSpec> {
         self.models.iter().find(|m| m.id == id)
     }
@@ -1602,14 +1612,19 @@ mod tests {
         };
         let said: Vec<&DeviceSpec> = catalog.devices.values().filter(says_so).collect();
         assert!(said.len() >= 8, "{} specs say so", said.len());
+        // generic-snmp says so of its receiving notifications.
+        let settings = json!({"trap_port": 162}).as_object().unwrap().clone();
         let refused: Vec<&str> = said
             .into_iter()
-            .filter(|s| !s.core_listens_only())
+            .filter(|s| !s.may_omit_host(&settings))
             .map(|s| s.id.as_str())
             .collect();
-        // generic-snmp needs none only with trap_port set, which its ports
-        // cannot say; the core still refuses it an empty host then.
-        assert_eq!(refused, ["generic-snmp"]);
+        assert!(refused.is_empty(), "{refused:?}");
+        // An agent is needed when no notifications are received.
+        let snmp = catalog.device("generic-snmp").unwrap();
+        assert!(!snmp.may_omit_host(&Params::new()));
+        let ups = catalog.device("apc-ups").unwrap();
+        assert!(!ups.may_omit_host(&settings));
         let hosted = json!({"link": "rtp_host"}).as_object().unwrap().clone();
         for id in ["generic-midi", "midi-show-control"] {
             assert!(catalog.device(id).unwrap().hosts_session(&hosted), "{id}");

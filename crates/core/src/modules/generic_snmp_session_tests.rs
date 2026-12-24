@@ -66,6 +66,50 @@ fn open(core: &Core, port: u16, settings: Json) -> DeviceId {
     .unwrap()
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn opened_with_no_host_it_receives_notifications_from_any_sender() {
+    let core = core();
+    let request = |settings: Json| OpenRequest {
+        device: "generic-snmp".into(),
+        model: "generic".into(),
+        host: String::new(),
+        port: None,
+        settings: settings.as_object().unwrap().clone(),
+        monitor: true,
+    };
+    let trap_port = free_udp_port();
+    let id = core.open(request(json!({"trap_port": trap_port}))).unwrap();
+    // A v2c trap: sysUpTime.0 and snmpTrapOID.0 (coldStart).
+    let trap: &[u8] = &[
+        0x30, 0x40, 0x2, 0x1, 0x1, 0x4, 0x6, 0x70, 0x75, 0x62, 0x6c, 0x69, 0x63, 0xa7, 0x33, 0x2,
+        0x1, 0x1, 0x2, 0x1, 0x0, 0x2, 0x1, 0x0, 0x30, 0x28, 0x30, 0xd, 0x6, 0x8, 0x2b, 0x6, 0x1,
+        0x2, 0x1, 0x1, 0x3, 0x0, 0x43, 0x1, 0x5, 0x30, 0x17, 0x6, 0xa, 0x2b, 0x6, 0x1, 0x6, 0x3,
+        0x1, 0x1, 0x4, 0x1, 0x0, 0x6, 0x9, 0x2b, 0x6, 0x1, 0x6, 0x3, 0x1, 0x1, 0x5, 0x1,
+    ];
+    let mut heard = Vec::new();
+    for from in ["127.0.0.2", "127.0.0.3"] {
+        let sender = UdpSocket::bind((from, 0)).await.unwrap();
+        let source = sender.local_addr().unwrap().to_string();
+        // Sent until heard: the port may still be opening.
+        let state = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                sender
+                    .send_to(trap, ("127.0.0.1", trap_port))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let state = core.snapshot(id).unwrap().state;
+                if state["traps"]["last"]["source"] == source.as_str() {
+                    return state;
+                }
+            }
+        })
+        .await;
+        heard.push(state.is_ok());
+    }
+    assert_eq!(heard, [true, true]);
+}
+
 async fn wait_for_state(core: &Core, id: DeviceId, pred: impl Fn(&Json) -> bool) -> Json {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {

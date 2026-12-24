@@ -189,7 +189,9 @@ pub struct OpenRequest {
     /// keep the name, so a TLS certificate is checked against it. May be
     /// empty or left out for an integration on which only the core listens
     /// (every one of its `ports` is `listener: core`), such as `osc-listener`,
-    /// which hears any sender; it is then `0.0.0.0`.
+    /// which hears any sender, for a hosted MIDI session, and for
+    /// `generic-snmp` receiving notifications only (`trap_port`); it is then
+    /// `0.0.0.0`.
     #[serde(default)]
     pub host: String,
     /// The device's port, when it is not the protocol's default: many devices
@@ -459,9 +461,7 @@ impl Core {
             })?;
         let settings = catalog::validate(&spec.settings, &request.settings)
             .map_err(|message| OpenError::InvalidSettings { message })?;
-        let host = if request.host.trim().is_empty()
-            && (spec.core_listens_only() || spec.hosts_session(&settings))
-        {
+        let host = if request.host.trim().is_empty() && spec.may_omit_host(&settings) {
             IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
         } else {
             resolve(&request.host)?

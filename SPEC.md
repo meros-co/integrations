@@ -1084,7 +1084,9 @@ An integration whose every port is `listener: core` reaches out to no device,
 so it may be opened with the host empty or left out (it is then `0.0.0.0`).
 Its module decides whether it can do without one: `osc-listener` hears any
 sender and needs none, while `tsl-umd-listener` is one switcher per device,
-told apart by address, and refuses to open without it.
+told apart by address, and refuses to open without it. `generic-snmp` may also
+be opened so when `trap_port` is set: it then receives any sender's
+notifications and answers no commands.
 
 ### Events
 
